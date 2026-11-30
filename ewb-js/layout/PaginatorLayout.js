@@ -2,6 +2,7 @@
  * 📐 HTML5 표준 다단(CSS Multi-column) & 세로 페이지 스냅 조판 레이아웃 엔진 (PaginatorLayout)
  * - 📖 [가로/세로 통합] paginated(가로 다단) 및 scrolled(세로 페이지/부드러운 스크롤) 단일 코어 지원
  * - 📏 [정수배 Spacer 마감] 세로 끝 여백 실측 보정(실제 본문 끝 좌표 검증 포함) 및 2단 홀수 컬럼 끝 여백 보정으로 마지막 빈 페이지 차단
+ * - 🛡️ [미열람 본문 가드] scrolled 모드 챕터 끝 직전 페이지에서 이미지/여백 오차로 인한 빈 마지막 페이지 진입 차단 (_hasUnreadContentBelow)
  * - ✂️ [상단 잘림 & 빈 줄 스냅] scrolled 모드 이동/끝점 진입 시 상단 걸침 줄 및 소형 빈 줄을 첫 텍스트 줄에 정렬
  * - 📱 [네이티브 스크롤 격리] scrolled 모드에서 overscroll-behavior: contain으로 새로고침/외부 체이닝 차단
  * - 🎯 [Range/앵커 즉시 점프] CFI Range 및 #id 앵커의 실측 좌표를 기반으로 목표 페이지/스크롤 위치 즉시 이동
@@ -434,6 +435,43 @@ export class PaginatorLayout {
     }
 
     /**
+     * scrolled 모드에서 현재 뷰포트 바닥(pageHeight) 아래에 아직 읽지 않은 텍스트 줄이나 미디어가 존재하는지 검사합니다.
+     * - 이미지/문단여백 등으로 scrollPos가 비정수배 위치에 서고 _actualContentBottom이 half-leading/여백 차이로 몇 px 초과할 때
+     *   이미 화면에 100% 표시된 마지막 줄 뒤에 빈 마지막 페이지가 열리는 현상을 차단합니다.
+     * @param {number} pageHeight - 현재 뷰포트 1페이지 높이 (px)
+     * @param {number} [maxRemainingScroll=pageHeight] - 남은 스크롤 여유 높이 (px)
+     * @returns {boolean} 뷰포트 아래에 미열람 텍스트 또는 미디어가 존재하면 true
+     * @private
+     */
+    _hasUnreadContentBelow(pageHeight, maxRemainingScroll = pageHeight) {
+        if (!this.doc?.body) return true;
+
+        const safePageH = Math.max(100, Number(pageHeight) || 600);
+        const scanBottom = safePageH + Math.max(safePageH, Number(maxRemainingScroll) || safePageH) + 60;
+
+        const lines = collectVisibleTextLines(this.doc, {
+            viewportTop: 0,
+            viewportBottom: scanBottom,
+            viewportRight: this.metrics?.contentWidth,
+            resolveLineText: false
+        });
+        if (lines.some((l) => l.bottom > safePageH + 0.5)) {
+            return true;
+        }
+
+        const mediaNodes = this.doc.body.querySelectorAll('img, svg, video, canvas');
+        for (const el of mediaNodes) {
+            if (el.closest?.(`[${END_SPACER_ATTR}="true"]`)) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width > 10 && r.height > 10 && r.bottom > safePageH + 2 && r.top < scanBottom) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * scrolled 모드 nextPage/prevPage 이동 시 목표 뷰포트 상단 첫 텍스트 줄을 y=0 첫 줄에 맞춥니다.
      * - DOM을 삭제하지 않고 scrollTo 목표 좌표만 1회 보정합니다.
      * - prevPage 시 챕터 맨 처음(scrollTop<=1)에는 개입하지 않아 이전 챕터 경계 진입을 보장합니다.
@@ -696,6 +734,7 @@ export class PaginatorLayout {
 
     /**
      * 다음 페이지로 이동합니다. 경계에 도달한 경우 moved=false, atBoundary='end'를 반환합니다.
+     * - scrolled 모드 챕터 끝 직전 페이지에서는 뷰포트 아래에 미열람 텍스트/이미지가 없으면 빈 마지막 페이지를 건너뛰고 즉시 경계 인계합니다.
      * @param {Object} [options={}]
      * @param {number|null} [options.distance=null] - 세로 모드 명시적 이동 거리(px)
      * @param {boolean} [options.lineSnap=true] - 세로 모드 줄 경계 자동 스냅 사용 여부
@@ -725,6 +764,27 @@ export class PaginatorLayout {
         if (this.flow === 'paginated') {
             const res = this.goToPage(stats.currentPage + 1, behavior);
             return { ...res, atBoundary: null };
+        }
+
+        const lineH = Math.max(12, Number(this.metrics?.exactLineHeightPx || 24));
+        if (
+            this.metrics &&
+            stats.scrollPos + stats.stepSize >= stats.maxScrollPos - Math.max(24, lineH) &&
+            !this._hasUnreadContentBelow(this.metrics.pageHeight, Math.max(0, stats.maxScrollPos - stats.scrollPos))
+        ) {
+            this.logger?.trace?.({
+                action: 'nextPage',
+                caller: 'PaginatorLayout',
+                state: this.flow,
+                delta: `page=${stats.currentPage + 1}/${stats.totalPages}, pos=${stats.scrollPos.toFixed(1)}/${stats.maxScrollPos.toFixed(1)}px, textBottom=${this._actualContentBottom}px`,
+                result: 'atBoundary=end (no_unread_content_below)'
+            });
+            return {
+                moved: false,
+                atBoundary: 'end',
+                currentPage: stats.currentPage,
+                totalPages: stats.totalPages
+            };
         }
 
         let delta = Number(options.distance || 0);

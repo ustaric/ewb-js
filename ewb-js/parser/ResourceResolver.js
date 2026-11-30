@@ -10,6 +10,10 @@
 import { resolveRelativeZipPath } from './ZipReader.js';
 
 const EXTERNAL_OR_SPECIAL_SCHEME = /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i;
+const EXTERNAL_NETWORK_SCHEME = /^(?:https?:|\/\/)/i;
+const DANGEROUS_RESOURCE_SCHEME = /^(?:javascript:|vbscript:|data:\s*(?:text\/html|application\/xhtml\+xml|text\/javascript|application\/javascript))/i;
+const DANGEROUS_EMBED_DATA_SCHEME = /^data:\s*image\/svg\+xml/i;
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
 
 /**
  * EPUB 내부 리소스 Blob URL 변환 및 해제 관리 클래스
@@ -19,13 +23,25 @@ export class ResourceResolver {
      * @param {Object} options
      * @param {import('./ZipReader.js').ZipReader} options.zipReader - ZIP 리더 인스턴스
      * @param {Object|null} [options.logger=null] - EngineLogger 인스턴스
+     * @param {boolean} [options.blockExternalUrls=false] - http(s):// 및 위험 스킴 리소스 차단 여부
+     * @param {boolean} [options.handleMissingResources=false] - ZIP 내 누락 리소스 마킹 및 안전한 정리 여부
+     * @param {Function|null} [options.onUnresolvedResource=null] - 미해결/차단 리소스 알림 콜백
      */
-    constructor({ zipReader, logger = null }) {
+    constructor({
+        zipReader,
+        logger = null,
+        blockExternalUrls = false,
+        handleMissingResources = false,
+        onUnresolvedResource = null
+    }) {
         if (!zipReader) {
             throw new Error('ResourceResolver requires a ZipReader instance.');
         }
         this.zip = zipReader;
         this._log = logger?.child ? logger.child('ResourceResolver') : null;
+        this.blockExternalUrls = Boolean(blockExternalUrls);
+        this.handleMissingResources = Boolean(handleMissingResources);
+        this.onUnresolvedResource = typeof onUnresolvedResource === 'function' ? onUnresolvedResource : null;
 
         /** @type {Map<string, string>} 정규화된 zipPath -> Blob URL */
         this._blobCache = new Map();
@@ -34,6 +50,36 @@ export class ResourceResolver {
         this._resolvedCssCache = new Map();
 
         this._isDisposed = false;
+    }
+
+    /**
+     * 차단 대상 외부 네트워크 또는 위험 스킴 URL인지 판정합니다.
+     * @param {string} rawRef
+     * @returns {{ blocked: boolean, reason: 'dangerous_scheme'|'external_url'|null }}
+     */
+    _checkBlockedRef(rawRef) {
+        const trimmed = String(rawRef || '').trim();
+        if (!trimmed) return { blocked: false, reason: null };
+        if (DANGEROUS_RESOURCE_SCHEME.test(trimmed)) {
+            return { blocked: true, reason: 'dangerous_scheme' };
+        }
+        if (this.blockExternalUrls && EXTERNAL_NETWORK_SCHEME.test(trimmed)) {
+            return { blocked: true, reason: 'external_url' };
+        }
+        return { blocked: false, reason: null };
+    }
+
+    /**
+     * 미해결 또는 차단된 리소스 이벤트를 선택적 콜백으로 통지합니다.
+     * @param {string} kind
+     * @param {string} rawRef
+     * @param {string} chapterZipPath
+     */
+    _notifyUnresolved(kind, rawRef, chapterZipPath) {
+        if (!this.onUnresolvedResource) return;
+        try {
+            this.onUnresolvedResource({ kind, rawRef, chapterZipPath });
+        } catch (e) {}
     }
 
     /**
@@ -118,11 +164,22 @@ export class ResourceResolver {
             /@import\s+(?:url\(\s*(['"]?)([^)'"]+)\1\s*\)|(['"])([^'"]+)\3)([^;]*);/gi,
             (fullMatch, _q1, urlHref, _q2, strHref, mediaRest) => {
                 const targetHref = (urlHref || strHref || '').trim();
+                const blockCheck = this._checkBlockedRef(targetHref);
+                if (blockCheck.blocked) {
+                    this._notifyUnresolved(blockCheck.reason, targetHref, cssFilePath);
+                    return '/* [EWB blocked external @import] */';
+                }
                 if (!targetHref || EXTERNAL_OR_SPECIAL_SCHEME.test(targetHref)) {
                     return fullMatch;
                 }
                 const resolvedUrl = this.resolveStylesheetUrl(cssFilePath, targetHref, visitedCssSet);
-                if (!resolvedUrl) return fullMatch;
+                if (!resolvedUrl) {
+                    if (this.handleMissingResources) {
+                        this._notifyUnresolved('missing_css_import', targetHref, cssFilePath);
+                        return '/* [EWB missing @import] */';
+                    }
+                    return fullMatch;
+                }
                 return `@import url("${resolvedUrl}")${mediaRest || ''};`;
             }
         );
@@ -132,10 +189,19 @@ export class ResourceResolver {
             /url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi,
             (fullMatch, _quote, rawUrl) => {
                 const trimmed = (rawUrl || '').trim();
+                const blockCheck = this._checkBlockedRef(trimmed);
+                if (blockCheck.blocked) {
+                    this._notifyUnresolved(blockCheck.reason, trimmed, cssFilePath);
+                    return 'url("data:,")';
+                }
                 if (!trimmed || EXTERNAL_OR_SPECIAL_SCHEME.test(trimmed)) {
                     return fullMatch;
                 }
                 const blobUrl = this.getBlobUrl(cssFilePath, trimmed);
+                if (!blobUrl && this.handleMissingResources) {
+                    this._notifyUnresolved('missing_css_url', trimmed, cssFilePath);
+                    return 'url("data:,")';
+                }
                 return blobUrl ? `url("${blobUrl}")` : fullMatch;
             }
         );
@@ -147,21 +213,33 @@ export class ResourceResolver {
      * 파싱된 챕터 Document(또는 Element) 내부의 모든 상대 경로 리소스를 Blob URL로 치환합니다.
      * @param {Document} doc - 챕터 Document 객체
      * @param {string} chapterZipPath - 해당 챕터 XHTML의 ZIP 내부 경로
-     * @returns {{ rewrittenCount: number }} 치환된 항목 수 통계
+     * @returns {{ rewrittenCount: number, blockedExternalCount: number, missingResourceCount: number }} 치환된 항목 수 통계
      */
     resolveDocumentResources(doc, chapterZipPath) {
         if (!doc || this._isDisposed) {
-            return { rewrittenCount: 0 };
+            return { rewrittenCount: 0, blockedExternalCount: 0, missingResourceCount: 0 };
         }
 
         let rewrittenCount = 0;
+        let blockedExternalCount = 0;
+        let missingResourceCount = 0;
 
         // 1. <link rel="stylesheet" href="..."> & icon 등
         const links = doc.querySelectorAll('link[href]');
         for (const linkEl of links) {
             const rel = (linkEl.getAttribute('rel') || '').toLowerCase();
             const rawHref = linkEl.getAttribute('href');
-            if (!rawHref || EXTERNAL_OR_SPECIAL_SCHEME.test(rawHref.trim())) continue;
+            const trimmedHref = (rawHref || '').trim();
+            const blockCheck = this._checkBlockedRef(trimmedHref);
+            if (blockCheck.blocked) {
+                linkEl.setAttribute('data-ewb-blocked-href', rawHref);
+                linkEl.removeAttribute('href');
+                linkEl.disabled = true;
+                blockedExternalCount++;
+                this._notifyUnresolved(blockCheck.reason, rawHref, chapterZipPath);
+                continue;
+            }
+            if (!trimmedHref || EXTERNAL_OR_SPECIAL_SCHEME.test(trimmedHref)) continue;
 
             const blobUrl = rel.includes('stylesheet')
                 ? this.resolveStylesheetUrl(chapterZipPath, rawHref)
@@ -171,14 +249,21 @@ export class ResourceResolver {
                 linkEl.setAttribute('data-ewb-raw-href', rawHref);
                 linkEl.setAttribute('href', blobUrl);
                 rewrittenCount++;
+            } else if (this.handleMissingResources) {
+                linkEl.setAttribute('data-ewb-raw-href', rawHref);
+                linkEl.setAttribute('data-ewb-missing-resource', 'true');
+                linkEl.removeAttribute('href');
+                linkEl.disabled = true;
+                missingResourceCount++;
+                this._notifyUnresolved('missing_link', rawHref, chapterZipPath);
             }
         }
 
-        // 2. <style> 태그 내부 CSS url(...) 및 @import 치환
+        // 2. <style> 태그 내부 CSS url(...) 및 @import 치환 (대소문자 무관)
         const styleTags = doc.querySelectorAll('style');
         for (const styleTag of styleTags) {
             const rawCss = styleTag.textContent || '';
-            if (rawCss.includes('url(') || rawCss.includes('@import')) {
+            if (/url\s*\(|@import/i.test(rawCss)) {
                 const rewrittenCss = this.rewriteCssText(rawCss, chapterZipPath);
                 if (rewrittenCss !== rawCss) {
                     styleTag.textContent = rewrittenCss;
@@ -187,10 +272,11 @@ export class ResourceResolver {
             }
         }
 
-        // 3. 인라인 style="..." 속성 내 url(...) 치환
-        const inlineStyledEls = doc.querySelectorAll('[style*="url("]');
+        // 3. 인라인 style="..." 속성 내 url(...) 치환 (대소문자 무관)
+        const inlineStyledEls = doc.querySelectorAll('[style]');
         for (const el of inlineStyledEls) {
             const rawStyle = el.getAttribute('style') || '';
+            if (!/url\s*\(/i.test(rawStyle)) continue;
             const rewrittenStyle = this.rewriteCssText(rawStyle, chapterZipPath);
             if (rewrittenStyle !== rawStyle) {
                 el.setAttribute('style', rewrittenStyle);
@@ -198,16 +284,91 @@ export class ResourceResolver {
             }
         }
 
-        // 4. [src] 속성 (img, audio, video, source, track, embed)
+        // 4. [src] & [srcset] 속성 (img, audio, video, source, track, embed)
         const srcElements = doc.querySelectorAll('img[src], audio[src], video[src], source[src], track[src], embed[src]');
         for (const el of srcElements) {
             const rawSrc = el.getAttribute('src');
-            if (!rawSrc || EXTERNAL_OR_SPECIAL_SCHEME.test(rawSrc.trim())) continue;
+            const trimmedSrc = (rawSrc || '').trim();
+            const isEmbedOrObj = el.tagName?.toLowerCase() === 'embed';
+            const blockCheck = (isEmbedOrObj && DANGEROUS_EMBED_DATA_SCHEME.test(trimmedSrc))
+                ? { blocked: true, reason: 'dangerous_scheme' }
+                : this._checkBlockedRef(trimmedSrc);
+            if (blockCheck.blocked) {
+                el.setAttribute('data-ewb-blocked-src', rawSrc);
+                el.removeAttribute('src');
+                blockedExternalCount++;
+                this._notifyUnresolved(blockCheck.reason, rawSrc, chapterZipPath);
+                continue;
+            }
+            if (!trimmedSrc || EXTERNAL_OR_SPECIAL_SCHEME.test(trimmedSrc)) continue;
             const blobUrl = this.getBlobUrl(chapterZipPath, rawSrc);
             if (blobUrl) {
                 el.setAttribute('data-ewb-raw-src', rawSrc);
                 el.setAttribute('src', blobUrl);
                 rewrittenCount++;
+            } else if (this.handleMissingResources) {
+                el.setAttribute('data-ewb-raw-src', rawSrc);
+                el.setAttribute('data-ewb-missing-resource', 'true');
+                el.removeAttribute('src');
+                if (el.tagName?.toLowerCase() === 'img' && !el.getAttribute('alt')) {
+                    el.setAttribute('alt', '누락된 이미지');
+                }
+                missingResourceCount++;
+                this._notifyUnresolved('missing_media', rawSrc, chapterZipPath);
+            }
+        }
+
+        // 4-1. img[srcset], source[srcset] 내 외부 URL 차단 및 내부 경로 Blob URL 치환 (data: URI 내부 쉼표 보존)
+        const srcsetElements = doc.querySelectorAll('img[srcset], source[srcset]');
+        for (const el of srcsetElements) {
+            const rawSrcset = el.getAttribute('srcset') || '';
+            if (!rawSrcset.trim()) continue;
+            const candidates = [];
+            const srcsetRegex = /(?:^|,)\s*(data:[^\s,]+,[^\s]+|[^\s,]+)(?:\s+([^,]+?))?(?=\s*(?:,|$))/gi;
+            let match;
+            while ((match = srcsetRegex.exec(rawSrcset)) !== null) {
+                candidates.push({
+                    refUrl: (match[1] || '').trim(),
+                    descriptor: (match[2] || '').trim()
+                });
+            }
+            const rewrittenParts = [];
+            let changed = false;
+
+            for (const { refUrl, descriptor } of candidates) {
+                if (!refUrl) continue;
+                const blockCheck = this._checkBlockedRef(refUrl);
+                if (blockCheck.blocked) {
+                    blockedExternalCount++;
+                    changed = true;
+                    this._notifyUnresolved(blockCheck.reason, refUrl, chapterZipPath);
+                    continue;
+                }
+                if (EXTERNAL_OR_SPECIAL_SCHEME.test(refUrl)) {
+                    rewrittenParts.push(descriptor ? `${refUrl} ${descriptor}` : refUrl);
+                    continue;
+                }
+                const blobUrl = this.getBlobUrl(chapterZipPath, refUrl);
+                if (blobUrl) {
+                    rewrittenParts.push(descriptor ? `${blobUrl} ${descriptor}` : blobUrl);
+                    changed = true;
+                    rewrittenCount++;
+                } else if (this.handleMissingResources) {
+                    missingResourceCount++;
+                    changed = true;
+                    this._notifyUnresolved('missing_srcset', refUrl, chapterZipPath);
+                } else {
+                    rewrittenParts.push(descriptor ? `${refUrl} ${descriptor}` : refUrl);
+                }
+            }
+
+            if (changed) {
+                el.setAttribute('data-ewb-raw-srcset', rawSrcset);
+                if (rewrittenParts.length > 0) {
+                    el.setAttribute('srcset', rewrittenParts.join(', '));
+                } else {
+                    el.removeAttribute('srcset');
+                }
             }
         }
 
@@ -215,44 +376,118 @@ export class ResourceResolver {
         const posterEls = doc.querySelectorAll('video[poster]');
         for (const el of posterEls) {
             const rawPoster = el.getAttribute('poster');
+            const blockCheck = this._checkBlockedRef(rawPoster);
+            if (blockCheck.blocked) {
+                el.setAttribute('data-ewb-blocked-poster', rawPoster);
+                el.removeAttribute('poster');
+                blockedExternalCount++;
+                this._notifyUnresolved(blockCheck.reason, rawPoster, chapterZipPath);
+                continue;
+            }
+            if (!rawPoster || EXTERNAL_OR_SPECIAL_SCHEME.test(rawPoster.trim())) continue;
             const blobUrl = this.getBlobUrl(chapterZipPath, rawPoster);
             if (blobUrl) {
                 el.setAttribute('poster', blobUrl);
                 rewrittenCount++;
+            } else if (this.handleMissingResources) {
+                el.setAttribute('data-ewb-missing-resource', 'true');
+                el.removeAttribute('poster');
+                missingResourceCount++;
+                this._notifyUnresolved('missing_poster', rawPoster, chapterZipPath);
             }
         }
 
         const objectEls = doc.querySelectorAll('object[data]');
         for (const el of objectEls) {
             const rawData = el.getAttribute('data');
+            const blockCheck = DANGEROUS_EMBED_DATA_SCHEME.test((rawData || '').trim())
+                ? { blocked: true, reason: 'dangerous_scheme' }
+                : this._checkBlockedRef(rawData);
+            if (blockCheck.blocked) {
+                el.setAttribute('data-ewb-blocked-data', rawData);
+                el.removeAttribute('data');
+                blockedExternalCount++;
+                this._notifyUnresolved(blockCheck.reason, rawData, chapterZipPath);
+                continue;
+            }
+            if (!rawData || EXTERNAL_OR_SPECIAL_SCHEME.test(rawData.trim())) continue;
             const blobUrl = this.getBlobUrl(chapterZipPath, rawData);
             if (blobUrl) {
                 el.setAttribute('data', blobUrl);
                 rewrittenCount++;
+            } else if (this.handleMissingResources) {
+                el.setAttribute('data-ewb-missing-resource', 'true');
+                el.removeAttribute('data');
+                missingResourceCount++;
+                this._notifyUnresolved('missing_object', rawData, chapterZipPath);
             }
         }
 
-        // 6. SVG <image href="..."> / <image xlink:href="..."> (전자책 표지 SVG 페이지 대응)
-        const svgImages = doc.querySelectorAll('image');
-        for (const imgEl of svgImages) {
-            const hrefAttr = imgEl.getAttribute('href') ? 'href' : (imgEl.getAttribute('xlink:href') ? 'xlink:href' : null);
-            if (!hrefAttr) continue;
-            const rawHref = imgEl.getAttribute(hrefAttr);
+        // 6. SVG <image>, <use>, <feImage>의 href / xlink:href 처리 (외부 URL·위험 스킴 차단 및 내부 리소스 치환)
+        const svgRefEls = doc.querySelectorAll('image, use, feImage, feimage');
+        for (const svgEl of svgRefEls) {
+            const hasHref = svgEl.hasAttribute('href');
+            const hasXlinkAttr = svgEl.hasAttribute('xlink:href');
+            const hasXlinkNs = typeof svgEl.hasAttributeNS === 'function' && svgEl.hasAttributeNS(XLINK_NS, 'href');
+            if (!hasHref && !hasXlinkAttr && !hasXlinkNs) continue;
+
+            const rawHref = (hasHref ? svgEl.getAttribute('href') : null)
+                || (hasXlinkAttr ? svgEl.getAttribute('xlink:href') : null)
+                || (hasXlinkNs ? svgEl.getAttributeNS(XLINK_NS, 'href') : null)
+                || '';
+            const trimmedHref = rawHref.trim();
+
+            const clearSvgRefs = () => {
+                svgEl.removeAttribute('href');
+                svgEl.removeAttribute('xlink:href');
+                if (typeof svgEl.removeAttributeNS === 'function') {
+                    try { svgEl.removeAttributeNS(XLINK_NS, 'href'); } catch (e) {}
+                }
+            };
+
+            const blockCheck = this._checkBlockedRef(trimmedHref);
+            if (blockCheck.blocked) {
+                svgEl.setAttribute('data-ewb-blocked-href', rawHref);
+                clearSvgRefs();
+                blockedExternalCount++;
+                this._notifyUnresolved(blockCheck.reason, rawHref, chapterZipPath);
+                continue;
+            }
+            if (!trimmedHref || EXTERNAL_OR_SPECIAL_SCHEME.test(trimmedHref)) continue;
             const blobUrl = this.getBlobUrl(chapterZipPath, rawHref);
             if (blobUrl) {
-                imgEl.setAttribute('href', blobUrl);
-                if (hrefAttr === 'xlink:href') {
-                    imgEl.setAttribute('xlink:href', blobUrl);
+                if (hasHref || (!hasXlinkAttr && !hasXlinkNs)) {
+                    svgEl.setAttribute('href', blobUrl);
+                }
+                if (hasXlinkAttr) {
+                    svgEl.setAttribute('xlink:href', blobUrl);
+                }
+                if (hasXlinkNs && typeof svgEl.setAttributeNS === 'function') {
+                    try { svgEl.setAttributeNS(XLINK_NS, 'xlink:href', blobUrl); } catch (e) {}
                 }
                 rewrittenCount++;
+            } else if (this.handleMissingResources) {
+                svgEl.setAttribute('data-ewb-raw-href', rawHref);
+                svgEl.setAttribute('data-ewb-missing-resource', 'true');
+                clearSvgRefs();
+                missingResourceCount++;
+                this._notifyUnresolved('missing_svg_ref', rawHref, chapterZipPath);
             }
         }
 
-        // 7. 내부 앵커 <a href="...">는 Blob URL로 바꾸지 않고 해석된 ZIP 경로만 보존
+        // 7. 내부 앵커 <a href="...">는 Blob URL로 바꾸지 않고 해석된 ZIP 경로만 보존 (단, 위험 스킴은 차단)
         const anchorEls = doc.querySelectorAll('a[href]');
         for (const aEl of anchorEls) {
             const rawHref = aEl.getAttribute('href');
-            if (!rawHref || EXTERNAL_OR_SPECIAL_SCHEME.test(rawHref.trim())) continue;
+            const trimmedHref = (rawHref || '').trim();
+            if (trimmedHref && DANGEROUS_RESOURCE_SCHEME.test(trimmedHref)) {
+                aEl.setAttribute('data-ewb-blocked-href', rawHref);
+                aEl.setAttribute('href', '#');
+                blockedExternalCount++;
+                this._notifyUnresolved('dangerous_scheme', rawHref, chapterZipPath);
+                continue;
+            }
+            if (!trimmedHref || EXTERNAL_OR_SPECIAL_SCHEME.test(trimmedHref)) continue;
             const hashIdx = rawHref.indexOf('#');
             const filePart = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
             const hashPart = hashIdx >= 0 ? rawHref.slice(hashIdx) : '';
@@ -260,7 +495,7 @@ export class ResourceResolver {
             aEl.setAttribute('data-ewb-href', resolvedTarget);
         }
 
-        return { rewrittenCount };
+        return { rewrittenCount, blockedExternalCount, missingResourceCount };
     }
 
     /**

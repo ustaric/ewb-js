@@ -16,7 +16,7 @@
 - **스타일·테마 3계층 분리**: 코어 레이아웃(`#ewb-core-layout-style`), 사용자 타이포그래피(`#ewb-user-style`), 색상 테마(`#ewb-theme-style`)가 분리되어 `setTheme()` 호출 시 재조판 없이 0ms 색상 전환이 가능합니다.
 - **입력 출처(`source`) 전파 계약**: 이동·스크롤·재조판 API가 선택적 `source` 식별자(`'keyboard'`, `'mouseWheel'`, `'touchTap'`, `'touchScroll'`, `'nativeTouch'`, `'gamepad'`, `'autoScroll'`, `'tts'` 등)를 수용해 엔진 추적 로그와 `relocate` / `onRelocate` payload에 `trigger` + `source`를 일관 전달합니다.
 - **Mod/Plugin 확장 아키텍처 (`HookBus`, `EngineContext`)**: 12개 라이프사이클 훅(`priority` 정렬 및 인터셉트 지원), `registerApi()` / `getApi()` 공용 API 레지스트리 및 순수 기준 비교 계측(`getLayoutSnapshot()`, `measurePureBaseline()`)을 제공합니다.
-- **EPUB 2.0 / 3.0 표준 파싱 & 자동 GC (`ZipReader`, `EpubParser`, `ResourceResolver`)**: `fflate` 기반 ZIP 해제, `container.xml` → `OPF` → `Nav`/`NCX` 파싱, CSS `@import`/`url()` 재귀 Blob 치환 및 `destroy()` 시 일괄 `URL.revokeObjectURL()` 정리를 수행합니다.
+- **EPUB 2.0 / 3.0 표준 파싱, 리소스 보안 정책 & 자동 GC (`ZipReader`, `EpubParser`, `ResourceResolver`)**: `fflate` 기반 ZIP 해제, `container.xml` → `OPF` → `Nav`/`NCX` 파싱, DRM 및 손상 `encryption.xml` 구분(`DRM_PROTECTED` / `MALFORMED_ENCRYPTION_XML`), CSS `@import`/`url()`·`srcset`·SVG 참조의 재귀 Blob 치환, 위험 스킴(`javascript:`, `vbscript:`, 위험 `data:`) 상시 차단, 선택적 외부 URL 차단(`blockExternalUrls`)·누락 리소스 안전 정리(`handleMissingResources`)·미해결 알림(`onUnresolvedResource`) 및 `destroy()` 시 일괄 `URL.revokeObjectURL()` 정리를 수행합니다.
 - **표준 EPUB CFI 코덱 (`CfiCodec`)**: 단일 점 CFI, 2분할/3분할 범위 CFI 인코딩·디코딩, `[id]` 힌트 기반 DOM Range 복원 및 시작점 비교 헬퍼(`compareCfiStart`, `isSameCfiStart`)를 지원합니다.
 - **Foliate 호환 브릿지 (`FoliateCompatView`)**: 기존 `foliate-view` 호출 코드에서 점진적으로 전환할 수 있도록 `<ewb-compat-view>` Web Component 어댑터를 기본 내장합니다.
 
@@ -110,6 +110,27 @@
 
     await engine.open(epubFile);
 
+### 4. 외부 리소스 차단 · 누락 리소스 안전 정리 적용 (`EpubParser` + `ResourceResolver`)
+
+    import { EwbEngine, EpubParser } from './ewb-js/index.js';
+
+    const parser = new EpubParser({
+        resolverOptions: {
+            blockExternalUrls: true,
+            handleMissingResources: true,
+            onUnresolvedResource: ({ kind, rawRef, chapterZipPath }) => {
+                console.warn('[리소스 알림]', kind, rawRef, chapterZipPath);
+            }
+        }
+    });
+
+    const engine = new EwbEngine({
+        container: document.getElementById('viewer-host'),
+        parser
+    });
+
+    await engine.open(epubFile);
+
 ---
 
 ## 주요 생성자 옵션
@@ -129,7 +150,7 @@
 - `theme` (`Object | null`, 기본값 `null`): `{ backgroundColor, textColor, linkColor, selectionColor }`
 - `userCss` (`string`, 기본값 `''`): 폰트 패밀리, 자간, 문단 간격 등 사용자 CSS
 - `logger` (`EngineLogger | Object | null`, 기본값 `null`): `createLogger(...)` 인스턴스 또는 로거 설정
-- `parser` / `cfiCodec`: 커스텀 EPUB 파서 또는 CFI 코덱 주입 (선택)
+- `parser` / `cfiCodec`: 커스텀 EPUB 파서(`resolverOptions`·`resolverFactory` 포함 가능) 또는 CFI 코덱 주입 (선택)
 
 ---
 
@@ -326,3 +347,4 @@ AI는 사전에 정의된 개발 규칙과 프로젝트 운영 지침에 따라 
 개발자는 프로젝트의 목표와 개발 원칙을 정의하고, AI의 분석 결과와 수정 제안을 검토하여 주요 기술적 의사결정 및 변경 사항을 승인했습니다. 특히 사전 협의와 승인 없이는 기존 코드나 합의되지 않은 동작을 임의로 변경하지 않도록 승인 기반 개발 절차를 적용했습니다.
 
 AI의 분석 및 구현 역량과 개발자의 기획·감독·의사결정을 결합한 AI 협업 개발 프로젝트입니다.
+

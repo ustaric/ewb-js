@@ -236,8 +236,27 @@
 * **조합 API**: `getViewportMetrics()`, `getClippingMetrics()`, `getLayoutSnapshot()`, `measurePureBaseline(spineIndex, pureLayoutOptions)`, `createLogger()`
 * **장점**: `ewb` 로거가 비활성화(OFF)된 운영 환경에서도 `getLayoutSnapshot({ forceCapture: true })`와 `measurePureBaseline()`은 호출 시점에 즉시 계측 결과를 반환합니다.
 
-### 2.8 독립 부품(`Standalone`) 및 호환 Web Component 활용
+### 2.8 독립 부품(`Standalone`), 보안·누락 리소스 파서 주입 및 호환 Web Component 활용
 * **`EpubParser` / `ZipReader` 단독 사용**: 뷰어를 띄우지 않고 서재 목록에서 EPUB 메타데이터·표지(`book.getCover()`)·목차만 추출하거나, 이미 파싱된 `book` 객체를 `engine.open(book)`에 넘겨 중복 압축 해제를 막을 수 있습니다. (단, 공유 `book`을 넘긴 경우 `engine.destroy()`는 `book`을 해제하지 않으므로 소유자가 `book.dispose()`를 호출해야 합니다.)
+* **외부 URL 차단 및 누락 리소스 정책 주입**: `new EpubParser({ resolverOptions: { blockExternalUrls, handleMissingResources, onUnresolvedResource } })` 또는 `resolverFactory`로 리소스 정책을 구성해 `new EwbEngine({ container, parser })`에 주입하면 코어 수정 없이 외부 네트워크 요청 차단·누락 리소스 안전 정리·진단 알림을 적용할 수 있습니다.
+
+    import { EwbEngine, EpubParser } from './ewb-js/index.js';
+
+    const parser = new EpubParser({
+        resolverOptions: {
+            blockExternalUrls: true,
+            handleMissingResources: true,
+            onUnresolvedResource: ({ kind, rawRef, chapterZipPath }) => {
+                console.warn('미해결/차단 리소스:', kind, rawRef, chapterZipPath);
+            }
+        }
+    });
+
+    const engine = new EwbEngine({
+        container: document.getElementById('viewer-host'),
+        parser
+    });
+
 * **`FoliateCompatView` (`<ewb-compat-view>`)**: 기존 `foliate-view` 호환 인터페이스가 필요한 환경에서 `view.configure()`, `view.open()`, `view.init()`, `view.goTo()`, `view.next()`, `view.prev()`, `view.search()`, `view.renderer.*`를 제공합니다.
 
 ---
@@ -263,7 +282,7 @@
 | `theme` | `ThemeObject \| null` | `null` | `{ backgroundColor, textColor, linkColor, selectionColor }` (`bg`, `color`/`fg`, `link`, `selection` 별칭 지원) |
 | `userCss` | `string` | `''` | 사용자 폰트·문단 등 커스텀 CSS |
 | `logger` | `EngineLogger \| Object \| null` | `null` | `createLogger(...)` 인스턴스 또는 옵션 (`{ adapter, defaultChannel, level, enabled, channelMode, historyLimit }`) |
-| `parser` | `Object \| null` | `EpubParser` | 커스텀 파서 주입 |
+| `parser` | `Object \| null` | `EpubParser` | 커스텀 파서 주입 (`resolverOptions`·`resolverFactory` 설정 포함 가능) |
 | `cfiCodec` | `Object \| null` | `CfiCodec` | 커스텀 CFI 코덱 주입 |
 | `mods` | `Array<Function \| Object>` | `[]` | `createEpubEngine()` 전용: 생성 직후 `engine.use()`로 일괄 장착할 Mod 배열 |
 
@@ -278,7 +297,7 @@
 * `engine.destroy()` → `void`: 모든 슬롯, Mod, 외부 생성 프레임, Blob URL, `ResizeObserver` 해제 및 상태 `DESTROYED` 전환
 
 #### 이동 & 스크롤 (공통 `source` 출처 계약 지원)
-모든 이동·스크롤 메서드는 선택적으로 `source` 문자열(예: `'keyboard'`, `'mouseWheel'`, `'mouseClick'`, `'touchTap'`, `'touchScroll'`, `'touchSwipe'`, `'gamepad'`, `'autoScroll'`, `'tts'`)을 받아 엔진 내부 추적 로그(`EwbEngine:${trigger}(${source})`), `onRelocate` 훅, `relocate` 이벤트 payload에 그대로 전달합니다.
+모든 이동·스크롤 메서드는 선택적으로 `source` 문자열(예: `'keyboard'`, `'mouseWheel'`, `'mouseClick'`, `'touchTap'`, `'touchScroll'`, `'nativeTouch'`, `'touchSwipe'`, `'gamepad'`, `'autoScroll'`, `'tts'`)을 받아 엔진 내부 추적 로그(`EwbEngine:${trigger}(${source})`), `onRelocate` 훅, `relocate` 이벤트 payload에 그대로 전달합니다.
 
 * `engine.goTo(target, options)` → `Promise<Location | null>`: `spineIndex`(숫자), `epubcfi(...)`, `href#id`, `{ spineIndex | index, anchor }`로 이동 (`options`: `{ behavior = 'instant', source = 'api' }`)
 * `engine.nextPage(options)` / `engine.prevPage(options)` → `Promise<Location | null>`: 페이지 이동 (경계 시 `next`는 다음 챕터 `'start'`, `prev`는 이전 챕터 `'end'`로 자동 전환. `options`: `{ distance, lineSnap, behavior, source = 'api' }`)
@@ -440,9 +459,16 @@
   * 유틸 함수: `normalizeZipPath(rawPath)`, `resolveRelativeZipPath(baseFilePath, relativePath)`, `guessMimeType(filePath)`
   * `new ZipReader({ logger, customUnzip })`: `load(source)`, `resolveEntryKey(path)`, `has(path)`, `listFiles()`, `readBytes(path)`, `readText(path)`, `readBlob(path, mimeType)`, `dispose()`
 * `ResourceResolver`:
-  * `new ResourceResolver({ zipReader, logger })`: `getBlobUrl(baseFilePath, rawRef, explicitMimeType)`, `resolveStylesheetUrl(baseFilePath, rawCssHref, visitedCssSet)`, `rewriteCssText(cssText, cssFilePath, visitedCssSet)`, `resolveDocumentResources(doc, chapterZipPath)`, `dispose()`
+  * `new ResourceResolver({ zipReader, logger = null, blockExternalUrls = false, handleMissingResources = false, onUnresolvedResource = null })`:
+    * `blockExternalUrls`: `true`일 때 `http(s)://` 및 `//` 외부 네트워크 URL 차단 (참고: `javascript:`, `vbscript:`, `data:text/html|application/xhtml+xml|text/javascript|application/javascript` 및 `<embed>`/`<object>`의 `data:image/svg+xml` 등 위험 스킴은 `blockExternalUrls` 설정과 무관하게 항상 차단됨)
+    * `handleMissingResources`: `true`일 때 ZIP 내 누락 리소스를 안전하게 정리하고 마킹 (`data-ewb-missing-resource="true"`, `<link>` 비활성화 및 `href` 제거, 미디어 `src`/`srcset`/`poster`/`data` 및 SVG `href`/`xlink:href` 제거, `<img>`에 `alt` 미지정 시 `'누락된 이미지'` 부여, CSS `url(...)` → `url("data:,")`·`@import` → 주석 치환)
+    * `onUnresolvedResource`: `({ kind, rawRef, chapterZipPath }) => void` 콜백 (`kind`: `'dangerous_scheme' | 'external_url' | 'missing_css_import' | 'missing_css_url' | 'missing_link' | 'missing_media' | 'missing_srcset' | 'missing_poster' | 'missing_object' | 'missing_svg_ref'`)
+  * 메서드: `getBlobUrl(baseFilePath, rawRef, explicitMimeType)`, `resolveStylesheetUrl(baseFilePath, rawCssHref, visitedCssSet)`, `rewriteCssText(cssText, cssFilePath, visitedCssSet)`, `resolveDocumentResources(doc, chapterZipPath)` → `{ rewrittenCount, blockedExternalCount, missingResourceCount }` (`<link[href]>`, `<style>`, `[style]`, `src`, `img[srcset]`/`source[srcset]`, `video[poster]`, `object[data]`, SVG `<image>`/`<use>`/`<feImage>`, `<a[href]>` 위험 스킴 차단 및 `data-ewb-href` 해석 포함), `dispose()`
 * `EpubParser`:
-  * `new EpubParser({ logger, hookBus, customUnzip })`: `parse(source)` → `Promise<Book>` (DRM 검사, 폰트 난독화 허용, `container.xml` 폴백 탐색, EPUB3 Nav / EPUB2 NCX / Guide / Spine 목차 해석)
+  * `new EpubParser({ logger = null, hookBus = null, customUnzip = null, resolverFactory = null, resolverOptions = null })`:
+    * `resolverFactory`: `(resolverParams) => ResourceResolver` 커스텀 리졸버 팩토리 (`resolverParams`에는 `{ zipReader, logger, ...resolverOptions }` 전달)
+    * `resolverOptions`: 기본 `ResourceResolver` 생성 시 병합할 옵션 객체 (예: `{ blockExternalUrls: true, handleMissingResources: true, onUnresolvedResource }`)
+  * `parse(source)` → `Promise<Book>` (DRM 검사: `META-INF/rights.xml`, 폰트 난독화 외 암호화 알고리즘, `EncryptionMethod` 없는 `EncryptedData` 발견 시 `err.code = 'DRM_PROTECTED'` 예외, XML 파싱 오류가 있고 `EncryptionMethod`가 없는 `META-INF/encryption.xml` 시 `err.code = 'MALFORMED_ENCRYPTION_XML'` 예외, `container.xml` 폴백 탐색, EPUB3 Nav / EPUB2 NCX / Guide / Spine 목차 해석)
 
 #### `ChapterFrame` · `SlotController` · `PaginatorLayout` · `ViewportSnap`
 * `ChapterFrame`:
@@ -498,6 +524,7 @@
 | **기존 API 유지** | `EwbEngine` 기본 메서드 · 이벤트 · `HookBus` 기존 훅 | `open`, `goTo`, `nextPage`, `prevPage`, `setLayoutOptions`, `setUserCss`, `search`, `load`/`relocate` 이벤트 및 `behavior` 문자열 인자 계약 그대로 유지 |
 | **신규 API 추가** | 입력 출처(`source`) 전파 계약 · `onNativeScrollEnd` 훅 | 이동·스크롤·재조판 메서드에 `{ source }` 전달 시 `EwbEngine` 로그와 `relocate` / `onRelocate` payload에 `trigger`와 함께 `source` 제공 (`goToPage`/`scrollToTarget`/`scrollByPixels`/`scrollByLines`는 기존 `behavior` 문자열 2번째 인자와 `{ behavior, source }` 객체 및 3번째 인자 `extraOptions` 모두 수용), `scrolled` 네이티브 스크롤 정착 시 `onNativeScrollEnd` 발행 (`HookBus` 총 12대 훅) |
 | **신규 API 추가** | 부트스트랩 & 테마 & 계측 & CFI 유틸 API | `createEpubEngine({ mods })`, `autoResize` 옵션, `setTheme`/`getTheme`/`getThemeCss`, `getClippingMetrics`, `ctx.getLayoutSnapshot`, `ctx.measurePureBaseline`, `ctx.loadChapterHtml`, `ctx.getContainer`, `ctx.getState`, `ctx.unuse`, `ctx.listApis`, `compareCfiStart`/`isSameCfiStart` |
+| **신규 API 추가** | `ResourceResolver` 보안·누락 정책 & `EpubParser` 리졸버 주입 | `ResourceResolver`의 `blockExternalUrls`, `handleMissingResources`, `onUnresolvedResource` 옵션 및 `resolveDocumentResources()`의 `{ rewrittenCount, blockedExternalCount, missingResourceCount }` 반환 계약 추가 (`img[srcset]`/`source[srcset]`, SVG 참조, 위험 스킴 차단 포함). `EpubParser`에 `resolverFactory`·`resolverOptions` 주입 옵션 및 `DRM_PROTECTED` / `MALFORMED_ENCRYPTION_XML` 오류 코드 구분 추가 |
 | **동작/권장 전환** | `setUserCss()` 내 색상 지정 ➔ `setTheme()` 분리 | 기존에는 `userCss`에 배경/글자색을 함께 넣었으나, `setTheme()`로 색상을 분리하면 폰트·문단 설정을 유지한 채 재조판 없이 0ms 테마 전환 가능 |
 | **동작/권장 전환** | `ChapterFrame` 전환 트랜지션 제거 (`transition: 'none'`) | 기존 `opacity 140ms ease-out` 트랜지션을 제거하여 챕터 스왑 시에도 일반 페이지 넘김과 동일한 즉각(`0ms`) 전환으로 동작 |
 | **동작/권장 전환** | `skipLeadingBlankLines` 기본값 | 생성자 기본값은 `false`이며, `scrolled` 페이지 이동 시 상단 2.5줄 이하 빈 여백 스킵이 필요하면 명시적으로 `skipLeadingBlankLines: true` 전달 |

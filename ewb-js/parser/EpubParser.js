@@ -77,12 +77,18 @@ export class EpubParser {
      * @param {Object|null} [options.logger=null] - EngineLogger 인스턴스
      * @param {import('../core/HookBus.js').HookBus|null} [options.hookBus=null] - transformHtml 등 훅 실행용
      * @param {Function|null} [options.customUnzip=null] - ZipReader 커스텀 압축 해제 함수
+     * @param {Function|null} [options.resolverFactory=null] - 커스텀 ResourceResolver 팩토리
+     * @param {Object|null} [options.resolverOptions=null] - 기본 ResourceResolver 추가 옵션
      */
     constructor(options = {}) {
         this.logger = options.logger || null;
         this._log = options.logger?.child ? options.logger.child('EpubParser') : null;
         this.hookBus = options.hookBus || null;
         this.customUnzip = options.customUnzip || null;
+        this.resolverFactory = typeof options.resolverFactory === 'function' ? options.resolverFactory : null;
+        this.resolverOptions = (options.resolverOptions && typeof options.resolverOptions === 'object')
+            ? { ...options.resolverOptions }
+            : null;
     }
 
     /**
@@ -105,7 +111,14 @@ export class EpubParser {
             }
 
             const opfDoc = parseXmlOrHtml(opfXmlText, 'application/xml');
-            const resolver = new ResourceResolver({ zipReader: zip, logger: this.logger });
+            const resolverParams = {
+                zipReader: zip,
+                logger: this.logger,
+                ...(this.resolverOptions || {})
+            };
+            const resolver = this.resolverFactory
+                ? this.resolverFactory(resolverParams)
+                : new ResourceResolver(resolverParams);
 
             const metadata = this._parseMetadata(opfDoc);
             const manifest = this._parseManifest(opfDoc, opfPath);
@@ -185,7 +198,7 @@ export class EpubParser {
     }
 
     /**
-     * DRM 보호 파일 여부를 검사합니다. (폰트 난독화는 허용)
+     * DRM 보호 파일 여부를 검사합니다. (폰트 난독화 및 빈 encryption.xml은 허용, 깨진 XML은 별도 코드로 구분)
      * @param {ZipReader} zip
      */
     _checkDrmProtection(zip) {
@@ -196,18 +209,29 @@ export class EpubParser {
         }
 
         const encText = zip.readText('META-INF/encryption.xml');
-        if (!encText) return;
+        if (!encText || !encText.trim()) return;
 
-        const encDoc = parseXmlOrHtml(encText, 'application/xml');
+        const parser = new DOMParser();
+        const strictXmlDoc = parser.parseFromString(encText, 'application/xml');
+        const hasXmlParseError = strictXmlDoc.getElementsByTagName('parsererror').length > 0;
+        const encDoc = hasXmlParseError ? parser.parseFromString(encText, 'text/html') : strictXmlDoc;
+
         const methods = findByLocalName(encDoc, 'EncryptionMethod');
+        const encryptedDataEls = findByLocalName(encDoc, 'EncryptedData');
         const hasRealDrm = methods.some((m) => {
             const alg = (m.getAttribute('Algorithm') || '').trim();
             return alg && !FONT_OBFUSCATION_URIS.includes(alg);
         });
 
-        if (hasRealDrm || methods.length === 0) {
+        if (hasRealDrm || (encryptedDataEls.length > 0 && methods.length === 0)) {
             const err = new Error('DRM protected EPUB (META-INF/encryption.xml detected).');
             err.code = 'DRM_PROTECTED';
+            throw err;
+        }
+
+        if (hasXmlParseError && methods.length === 0) {
+            const err = new Error('Malformed META-INF/encryption.xml detected.');
+            err.code = 'MALFORMED_ENCRYPTION_XML';
             throw err;
         }
     }
