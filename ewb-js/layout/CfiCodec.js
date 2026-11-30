@@ -1,7 +1,7 @@
 /**
  * 🧭 국제 표준 EPUB CFI 인코더/디코더 및 DOM Range 좌표 변환기 (CfiCodec)
  * - 📜 [표준 규격 준수] epubcfi(/6/{spineStep}!/4/...:offset), 3분할 범위 CFI(common,start,end) 및 2분할 범위 CFI 완벽 지원
- * - 🛡️ [안전 복원] [id] 힌트 폴백, 오프셋 범위 클램핑(IndexSizeError 방지), 엔진 주입 요소 무시 탑재
+ * - 🛡️ [안전 복원] [id] 힌트 폴백, 오프셋 범위 클램핑(IndexSizeError 방지), 엔진/조판 주입 요소 무시 및 분할 텍스트 오프셋 보정 탑재
  * - 📐 [무의존성 좌표 비교] compareCfiStart / isSameCfiStart로 Range·Point·[id] 힌트 차이 없이 시작점 정밀 비교 지원
  * - 🔌 [무의존성 순수 모듈] 외부 라이브러리 없이 표준 DOM Node/Range API만으로 동작
  * 파일 경로: web/ewb-js/layout/CfiCodec.js
@@ -9,15 +9,16 @@
  */
 
 /**
- * 엔진이 조판·스타일을 위해 문서 내부에 주입한 요소인지 판별합니다.
+ * 엔진 또는 호스트 조판이 문서 내부에 주입한 보조 요소인지 판별합니다.
  * @param {Node|null} node
  * @returns {boolean}
  */
 function isEngineInjectedNode(node) {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
     const id = node.id;
-    if (id === 'ewb-core-layout-style' || id === 'ewb-user-style') return true;
-    return node.getAttribute?.('data-ewb-end-spacer') === 'true';
+    if (id === 'ewb-core-layout-style' || id === 'ewb-user-style' || id === 'ewb-theme-style') return true;
+    return node.getAttribute?.('data-ewb-end-spacer') === 'true'
+        || node.getAttribute?.('data-ewb-img-lead-spacer') === 'true';
 }
 
 /**
@@ -71,6 +72,7 @@ function encodeNodePath(node, offset, doc) {
     if (!node || !doc || !doc.documentElement) return '/4:0';
     const parts = [];
     let current = node;
+    let effectiveOffset = offset;
 
     while (current && current !== doc.documentElement) {
         const parent = current.parentNode;
@@ -78,8 +80,17 @@ function encodeNodePath(node, offset, doc) {
 
         if (current.nodeType === Node.TEXT_NODE) {
             let elemCount = 0;
+            let precedingTextLen = 0;
             for (let sib = parent.firstChild; sib && sib !== current; sib = sib.nextSibling) {
-                if (sib.nodeType === Node.ELEMENT_NODE && !isEngineInjectedNode(sib)) elemCount++;
+                if (sib.nodeType === Node.ELEMENT_NODE && !isEngineInjectedNode(sib)) {
+                    elemCount++;
+                    precedingTextLen = 0;
+                } else if (sib.nodeType === Node.TEXT_NODE) {
+                    precedingTextLen += sib.nodeValue ? sib.nodeValue.length : 0;
+                }
+            }
+            if (current === node && typeof offset === 'number' && offset >= 0) {
+                effectiveOffset = precedingTextLen + offset;
             }
             parts.unshift(`/${elemCount * 2 + 1}`);
         } else if (current.nodeType === Node.ELEMENT_NODE) {
@@ -94,7 +105,7 @@ function encodeNodePath(node, offset, doc) {
     }
 
     const path = parts.join('') || '/4';
-    return (typeof offset === 'number' && offset >= 0) ? `${path}:${offset}` : path;
+    return (typeof effectiveOffset === 'number' && effectiveOffset >= 0) ? `${path}:${effectiveOffset}` : path;
 }
 
 function findFirstTextNode(root) {
@@ -106,6 +117,40 @@ function findFirstTextNode(root) {
         if (found) return found;
     }
     return null;
+}
+
+/**
+ * 연속된 형제 텍스트 노드 구간에서 누적 문자 오프셋을 실제 대상 Text 노드와 로컬 오프셋으로 해석합니다.
+ * @param {Node} startTextNode
+ * @param {number} targetOffset
+ * @returns {{ node: Node, offset: number }}
+ */
+function resolveTextNodeAndOffset(startTextNode, targetOffset) {
+    if (!startTextNode || startTextNode.nodeType !== Node.TEXT_NODE) {
+        return { node: startTextNode, offset: 0 };
+    }
+
+    let remaining = Math.max(0, Number(targetOffset || 0));
+    let curr = startTextNode;
+    let lastTextNode = startTextNode;
+
+    while (curr) {
+        if (curr.nodeType === Node.ELEMENT_NODE && !isEngineInjectedNode(curr)) {
+            break;
+        }
+        if (curr.nodeType === Node.TEXT_NODE) {
+            lastTextNode = curr;
+            const len = curr.nodeValue ? curr.nodeValue.length : 0;
+            if (remaining <= len) {
+                return { node: curr, offset: remaining };
+            }
+            remaining -= len;
+        }
+        curr = curr.nextSibling;
+    }
+
+    const lastLen = lastTextNode.nodeValue ? lastTextNode.nodeValue.length : 0;
+    return { node: lastTextNode, offset: Math.min(lastLen, remaining) };
 }
 
 function walkDownSteps(startNode, steps) {
@@ -343,9 +388,8 @@ export class CfiCodec {
 
             const range = doc.createRange();
             if (startNode.nodeType === Node.TEXT_NODE) {
-                const maxLen = startNode.nodeValue ? startNode.nodeValue.length : 0;
-                const safeOffset = Math.min(maxLen, Math.max(0, Number(parsedCfi.start?.offset || 0)));
-                range.setStart(startNode, safeOffset);
+                const resolvedStart = resolveTextNodeAndOffset(startNode, parsedCfi.start?.offset || 0);
+                range.setStart(resolvedStart.node, resolvedStart.offset);
             } else {
                 range.setStart(startNode, 0);
             }
@@ -353,15 +397,15 @@ export class CfiCodec {
             if (!collapseToStart && parsedCfi.isRange && parsedCfi.end) {
                 const endNode = resolveNodeBySteps(doc, parsedCfi.end.steps || []);
                 if (endNode) {
-                    const safeEndOffset = endNode.nodeType === Node.TEXT_NODE
-                        ? Math.min(endNode.nodeValue ? endNode.nodeValue.length : 0, Math.max(0, Number(parsedCfi.end.offset || 0)))
-                        : 0;
+                    const resolvedEnd = endNode.nodeType === Node.TEXT_NODE
+                        ? resolveTextNodeAndOffset(endNode, parsedCfi.end.offset || 0)
+                        : { node: endNode, offset: 0 };
                     const endProbe = doc.createRange();
                     try {
-                        endProbe.setStart(endNode, safeEndOffset);
+                        endProbe.setStart(resolvedEnd.node, resolvedEnd.offset);
                         endProbe.collapse(true);
                         if (range.compareBoundaryPoints(Range.START_TO_START, endProbe) <= 0) {
-                            range.setEnd(endNode, safeEndOffset);
+                            range.setEnd(resolvedEnd.node, resolvedEnd.offset);
                             return range;
                         }
                     } finally {

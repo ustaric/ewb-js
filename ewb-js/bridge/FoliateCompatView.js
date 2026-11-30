@@ -72,6 +72,19 @@ export class FoliateCompatView extends HTMLElement {
         return this._rendererProxy;
     }
 
+    /**
+     * 엘리먼트가 DOM에서 실제로 제거되었을 때 엔진 및 구독 자원을 안전하게 회수합니다.
+     * - 동기적 노드 재이동(reparent) 오인 해제를 막기 위해 마이크로태스크에서 연결 상태를 재확인합니다.
+     * @returns {void}
+     */
+    disconnectedCallback() {
+        queueMicrotask(() => {
+            if (!this.isConnected && this._engine) {
+                this.close();
+            }
+        });
+    }
+
     attributeChangedCallback(name, oldValue, newValue) {
         if (oldValue === newValue || !this._engine || this._engine.state !== EngineState.ACTIVE) {
             return;
@@ -79,13 +92,80 @@ export class FoliateCompatView extends HTMLElement {
         this._syncAttributesToEngine();
     }
 
-    /** @private */
-    _syncAttributesToEngine() {
-        if (!this._engine) return;
+    /**
+     * observedAttributes(`flow`, `max-column-count`, `margin`, `max-inline-size`)를 EwbEngine 레이아웃 옵션으로 해석합니다.
+     * @returns {Object}
+     * @private
+     */
+    _parseLayoutAttributes() {
         const flow = this.getAttribute('flow') === 'scrolled' ? 'scrolled' : 'paginated';
         const maxCols = parseInt(this.getAttribute('max-column-count') || '0', 10);
         const pageSpread = maxCols === 1 ? 'single' : (maxCols === 2 ? 'double' : 'auto');
-        this._engine.setLayoutOptions({ flow, pageSpread });
+        const result = { flow, pageSpread };
+
+        const baseMargins = this._engineOptions.margins || {};
+        let top = Number(baseMargins.top ?? 40);
+        let bottom = Number(baseMargins.bottom ?? 40);
+        let left = Number(baseMargins.left ?? 48);
+        let right = Number(baseMargins.right ?? 48);
+        let hasMarginOverride = false;
+
+        if (this.hasAttribute('margin')) {
+            const rawMargin = String(this.getAttribute('margin') || '').trim();
+            const nums = rawMargin
+                .split(/[\s,]+/)
+                .map((part) => parseFloat(part))
+                .filter((n) => Number.isFinite(n) && n >= 0);
+
+            if (nums.length === 1) {
+                top = bottom = left = right = nums[0];
+                hasMarginOverride = true;
+            } else if (nums.length === 2) {
+                top = bottom = nums[0];
+                left = right = nums[1];
+                hasMarginOverride = true;
+            } else if (nums.length === 3) {
+                top = nums[0];
+                left = right = nums[1];
+                bottom = nums[2];
+                hasMarginOverride = true;
+            } else if (nums.length >= 4) {
+                top = nums[0];
+                right = nums[1];
+                bottom = nums[2];
+                left = nums[3];
+                hasMarginOverride = true;
+            }
+        }
+
+        if (this.hasAttribute('max-inline-size')) {
+            const maxInline = parseFloat(this.getAttribute('max-inline-size') || '0');
+            const hostWidth = this._hostEl?.clientWidth || this.clientWidth || 0;
+            if (Number.isFinite(maxInline) && maxInline > 0 && hostWidth > 0) {
+                const isPortrait = (this._hostEl?.clientHeight || this.clientHeight || 0) > hostWidth;
+                const effectiveCols = (flow === 'paginated' && !isPortrait && (pageSpread === 'double' || (pageSpread === 'auto' && hostWidth >= 600))) ? 2 : 1;
+                const colGap = Number(this._engineOptions.columnGap ?? 40);
+                const maxContentW = maxInline * effectiveCols + (effectiveCols === 2 ? colGap : 0);
+                const availableW = hostWidth - left - right;
+                if (availableW > maxContentW) {
+                    const extraEach = Math.floor((availableW - maxContentW) / 2);
+                    left += extraEach;
+                    right += extraEach;
+                    hasMarginOverride = true;
+                }
+            }
+        }
+
+        if (hasMarginOverride) {
+            result.margins = { top, bottom, left, right };
+        }
+        return result;
+    }
+
+    /** @private */
+    _syncAttributesToEngine() {
+        if (!this._engine) return;
+        this._engine.setLayoutOptions(this._parseLayoutAttributes());
     }
 
     /** @private */
@@ -94,15 +174,12 @@ export class FoliateCompatView extends HTMLElement {
             return this._engine;
         }
 
-        const flow = this.getAttribute('flow') === 'scrolled' ? 'scrolled' : 'paginated';
-        const maxCols = parseInt(this.getAttribute('max-column-count') || '0', 10);
-        const pageSpread = maxCols === 1 ? 'single' : (maxCols === 2 ? 'double' : 'auto');
+        const attrOptions = this._parseLayoutAttributes();
 
         this._engine = new EwbEngine({
             ...this._engineOptions,
+            ...attrOptions,
             container: this._hostEl,
-            flow,
-            pageSpread,
             userCss: this._pendingCss
         });
 

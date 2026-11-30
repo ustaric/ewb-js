@@ -497,7 +497,7 @@ export class EwbEngine {
      * @param {File|Blob|ArrayBuffer|Object} source
      * @param {Object} [options={}]
      * @param {number|string|Object} [options.initialLocation=0] - 초기 복원 위치 (index, CFI, href)
-     * @returns {Promise<Object>} 파싱된 Book 메타/구조 객체
+     * @returns {Promise<Object|null>} 파싱된 Book 메타/구조 객체 (취소·파괴 시 null)
      */
     async open(source, options = {}) {
         if (this._isDestroyed) throw new Error('[EwbEngine] Cannot open on destroyed engine');
@@ -505,28 +505,51 @@ export class EwbEngine {
         const token = ++this._openToken;
         this._setState(EngineState.OPENING);
 
-        // 이전 책 자원 정리 (외부 공유 Book이 아닌 자체 소유분만)
-        this.slots._destroyAllFrames?.();
+        // 이전 슬롯·프리로드 예약 및 책 자원 정리 (외부 공유 Book이 아닌 자체 소유분만)
+        if (typeof this.slots.cancelAllPending === 'function') {
+            this.slots.cancelAllPending();
+        } else {
+            this.slots._destroyAllFrames?.();
+        }
         if (this._ownsBookResources && typeof this.book?.dispose === 'function') {
             this.book.dispose();
         }
+        this.book = null;
+        this._ownsBookResources = false;
 
         const isPreParsedBook = Boolean(source && typeof source === 'object' && Array.isArray(source.sections) && !(source instanceof Blob));
+        let parsedBook = null;
+        let ownsParsed = false;
+
         if (isPreParsedBook) {
-            this.book = source;
-            this._ownsBookResources = false;
+            parsedBook = source;
+            ownsParsed = false;
         } else {
-            this.book = await this.parser.parse(source);
-            this._ownsBookResources = true;
+            parsedBook = await this.parser.parse(source);
+            ownsParsed = true;
         }
 
-        if (this._isDestroyed || token !== this._openToken) return this.book;
+        if (this._isDestroyed || token !== this._openToken) {
+            if (ownsParsed && typeof parsedBook?.dispose === 'function') {
+                try { parsedBook.dispose(); } catch (e) {}
+            }
+            return null;
+        }
+
+        this.book = parsedBook;
+        this._ownsBookResources = ownsParsed;
 
         await this.hookBus.emitAsync('onAfterParse', { book: this.book, engine: this }, { stopOnHandled: false });
+        if (this._isDestroyed || token !== this._openToken) {
+            return null;
+        }
         this._setState(EngineState.READY);
 
         if (options.autoMount !== false) {
             await this.goTo(options.initialLocation ?? 0, { behavior: 'instant', source: 'open' });
+            if (this._isDestroyed || token !== this._openToken) {
+                return null;
+            }
             this._setState(EngineState.ACTIVE);
         }
 
@@ -627,7 +650,26 @@ export class EwbEngine {
 
     /** @private */
     _resolveHrefTarget(rawHref) {
-        const [pathPart, rawAnchorId] = rawHref.split('#');
+        const trimmed = String(rawHref || '').trim();
+        if (trimmed.startsWith('#')) {
+            let anchorId = trimmed.slice(1);
+            try { anchorId = decodeURIComponent(anchorId); } catch (e) {}
+            const currentIdx = this.slots.getCurrentFrame()?.spineIndex ?? 0;
+            return { spineIndex: Math.max(0, currentIdx), anchorId };
+        }
+
+        if (typeof this.book?.resolveHref === 'function') {
+            let decodedHref = trimmed;
+            try { decodedHref = decodeURIComponent(trimmed); } catch (e) {}
+            const resolved = this.book.resolveHref(trimmed) || this.book.resolveHref(decodedHref);
+            if (resolved && Number.isInteger(resolved.index)) {
+                let anchorId = resolved.anchor || '';
+                try { anchorId = decodeURIComponent(anchorId); } catch (e) {}
+                return { spineIndex: Math.max(0, resolved.index), anchorId };
+            }
+        }
+
+        const [pathPart, rawAnchorId] = trimmed.split('#');
         let decodedPath = pathPart || '';
         let anchorId = rawAnchorId || '';
         try { decodedPath = decodeURIComponent(decodedPath); } catch (e) {}
@@ -649,7 +691,7 @@ export class EwbEngine {
     }
 
     /**
-     * 다음 페이지 이동 (챕터 끝 경계 시 다음 챕터 첫 페이지로 0ms 전환)
+     * 다음 페이지 이동 (챕터 끝 경계 시 다음 챕터 첫 페이지로 0ms 전환, 도서 끝 경계 시 null 반환)
      * @param {Object} [options={}]
      * @param {string} [options.source='api'] - 입력 출처 식별자
      * @returns {Promise<Object|null>}
@@ -663,11 +705,10 @@ export class EwbEngine {
         const res = frame.nextPage(options);
         if (!res.moved && res.atBoundary === 'end') {
             const nextFrame = await this.slots.moveChapter('next', { initialPosition: 'start' });
-            if (nextFrame) {
-                nextFrame.syncViewportClipMask({ enabled: true });
-                this._emit('chapterChange', { spineIndex: nextFrame.spineIndex, direction: 'next', frame: nextFrame });
-                this._emit('load', { spineIndex: nextFrame.spineIndex, doc: nextFrame.doc, frame: nextFrame });
-            }
+            if (!nextFrame || this._isDestroyed) return null;
+            nextFrame.syncViewportClipMask({ enabled: true });
+            this._emit('chapterChange', { spineIndex: nextFrame.spineIndex, direction: 'next', frame: nextFrame });
+            this._emit('load', { spineIndex: nextFrame.spineIndex, doc: nextFrame.doc, frame: nextFrame });
         } else {
             frame.syncViewportClipMask({ enabled: behavior !== 'smooth' });
         }
@@ -675,7 +716,7 @@ export class EwbEngine {
     }
 
     /**
-     * 이전 페이지 이동 (챕터 시작 경계 시 이전 챕터 마지막 페이지로 0ms 전환)
+     * 이전 페이지 이동 (챕터 시작 경계 시 이전 챕터 마지막 페이지로 0ms 전환, 도서 시작 경계 시 null 반환)
      * @param {Object} [options={}]
      * @param {string} [options.source='api'] - 입력 출처 식별자
      * @returns {Promise<Object|null>}
@@ -689,11 +730,10 @@ export class EwbEngine {
         const res = frame.prevPage(options);
         if (!res.moved && res.atBoundary === 'start') {
             const prevFrame = await this.slots.moveChapter('prev', { initialPosition: 'end' });
-            if (prevFrame) {
-                prevFrame.syncViewportClipMask({ enabled: true });
-                this._emit('chapterChange', { spineIndex: prevFrame.spineIndex, direction: 'prev', frame: prevFrame });
-                this._emit('load', { spineIndex: prevFrame.spineIndex, doc: prevFrame.doc, frame: prevFrame });
-            }
+            if (!prevFrame || this._isDestroyed) return null;
+            prevFrame.syncViewportClipMask({ enabled: true });
+            this._emit('chapterChange', { spineIndex: prevFrame.spineIndex, direction: 'prev', frame: prevFrame });
+            this._emit('load', { spineIndex: prevFrame.spineIndex, doc: prevFrame.doc, frame: prevFrame });
         } else {
             frame.syncViewportClipMask({ enabled: behavior !== 'smooth' });
         }
@@ -701,7 +741,7 @@ export class EwbEngine {
     }
 
     /**
-     * 다음 챕터로 이동합니다. (기본: 첫 페이지 'start')
+     * 다음 챕터로 이동합니다. (기본: 첫 페이지 'start', 도서 끝 경계 시 null 반환)
      * @param {Object} [options={}]
      * @param {'start'|'end'} [options.position='start']
      * @param {string} [options.source='api'] - 입력 출처 식별자
@@ -711,16 +751,15 @@ export class EwbEngine {
         const initialPosition = options.position === 'end' ? 'end' : 'start';
         const source = options.source || 'api';
         const nextFrame = await this.slots.moveChapter('next', { initialPosition });
-        if (nextFrame) {
-            nextFrame.syncViewportClipMask({ enabled: true });
-            this._emit('chapterChange', { spineIndex: nextFrame.spineIndex, direction: 'next', frame: nextFrame });
-            this._emit('load', { spineIndex: nextFrame.spineIndex, doc: nextFrame.doc, frame: nextFrame });
-        }
+        if (!nextFrame || this._isDestroyed) return null;
+        nextFrame.syncViewportClipMask({ enabled: true });
+        this._emit('chapterChange', { spineIndex: nextFrame.spineIndex, direction: 'next', frame: nextFrame });
+        this._emit('load', { spineIndex: nextFrame.spineIndex, doc: nextFrame.doc, frame: nextFrame });
         return this._emitRelocate('nextChapter', source);
     }
 
     /**
-     * 이전 챕터로 이동합니다. (기본: 첫 페이지 'start', 필요 시 { position: 'end' } 지정 가능)
+     * 이전 챕터로 이동합니다. (기본: 첫 페이지 'start', 필요 시 { position: 'end' } 지정 가능, 도서 시작 경계 시 null 반환)
      * @param {Object} [options={}]
      * @param {'start'|'end'} [options.position='start']
      * @param {string} [options.source='api'] - 입력 출처 식별자
@@ -730,11 +769,10 @@ export class EwbEngine {
         const initialPosition = options.position === 'end' ? 'end' : 'start';
         const source = options.source || 'api';
         const prevFrame = await this.slots.moveChapter('prev', { initialPosition });
-        if (prevFrame) {
-            prevFrame.syncViewportClipMask({ enabled: true });
-            this._emit('chapterChange', { spineIndex: prevFrame.spineIndex, direction: 'prev', frame: prevFrame });
-            this._emit('load', { spineIndex: prevFrame.spineIndex, doc: prevFrame.doc, frame: prevFrame });
-        }
+        if (!prevFrame || this._isDestroyed) return null;
+        prevFrame.syncViewportClipMask({ enabled: true });
+        this._emit('chapterChange', { spineIndex: prevFrame.spineIndex, direction: 'prev', frame: prevFrame });
+        this._emit('load', { spineIndex: prevFrame.spineIndex, doc: prevFrame.doc, frame: prevFrame });
         return this._emitRelocate('prevChapter', source);
     }
 

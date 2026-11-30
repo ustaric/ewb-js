@@ -19,6 +19,7 @@ import {
 
 const CORE_STYLE_ID = 'ewb-core-layout-style';
 const END_SPACER_ATTR = 'data-ewb-end-spacer';
+const IMG_LEAD_SPACER_ATTR = 'data-ewb-img-lead-spacer';
 
 /**
  * 단일 챕터 Document의 조판·페이지네이션·스크롤을 제어하는 클래스
@@ -203,9 +204,9 @@ export class PaginatorLayout {
     }
 
     /**
-     * 문서 본문 내 실제 비공백 텍스트 및 미디어 요소의 문서 절대 최하단 좌표(px)를 실측합니다.
+     * 문서 본문 내 실제 비공백 텍스트 및 미디어·비텍스트 자립 요소의 문서 절대 최하단 좌표(px)를 실측합니다.
      * - Range/getBoundingClientRect는 뷰포트 상대 좌표이므로 현재 scrollTop을 더해 문서 절대 좌표로 환산합니다.
-     * - [data-ewb-end-spacer="true"] 요소는 측정 대상에서 제외합니다.
+     * - [data-ewb-end-spacer="true"] 및 [data-ewb-img-lead-spacer="true"] 요소는 측정 대상에서 제외합니다.
      * @returns {number} 실제 본문 최하단 문서 좌표 (px, 내용물 없음 시 0)
      * @private
      */
@@ -224,7 +225,7 @@ export class PaginatorLayout {
                 acceptNode: (n) => {
                     const parent = n.parentElement;
                     if (!parent) return nodeFilter.FILTER_REJECT;
-                    if (parent.closest?.(`[${END_SPACER_ATTR}="true"]`)) {
+                    if (parent.closest?.(`[${END_SPACER_ATTR}="true"], [${IMG_LEAD_SPACER_ATTR}="true"]`)) {
                         return nodeFilter.FILTER_REJECT;
                     }
                     const tag = parent.tagName.toLowerCase();
@@ -254,9 +255,9 @@ export class PaginatorLayout {
                 range.detach();
             }
 
-            const mediaList = body.querySelectorAll('img, svg, video, canvas');
+            const mediaList = body.querySelectorAll('img, svg, video, canvas, hr, audio[controls], iframe, object, embed');
             for (const media of mediaList) {
-                if (media.closest?.(`[${END_SPACER_ATTR}="true"]`)) continue;
+                if (media.closest?.(`[${END_SPACER_ATTR}="true"], [${IMG_LEAD_SPACER_ATTR}="true"]`)) continue;
                 const mRect = media.getBoundingClientRect();
                 if (mRect.width > 0 && mRect.height > 0) {
                     const absBottom = mRect.bottom + scrollTop;
@@ -459,9 +460,9 @@ export class PaginatorLayout {
             return true;
         }
 
-        const mediaNodes = this.doc.body.querySelectorAll('img, svg, video, canvas');
+        const mediaNodes = this.doc.body.querySelectorAll('img, svg, video, canvas, audio[controls], iframe, object, embed');
         for (const el of mediaNodes) {
-            if (el.closest?.(`[${END_SPACER_ATTR}="true"]`)) continue;
+            if (el.closest?.(`[${END_SPACER_ATTR}="true"], [${IMG_LEAD_SPACER_ATTR}="true"]`)) continue;
             const r = el.getBoundingClientRect();
             if (r.width > 10 && r.height > 10 && r.bottom > safePageH + 2 && r.top < scanBottom) {
                 return true;

@@ -239,25 +239,7 @@
 ### 2.8 독립 부품(`Standalone`), 보안·누락 리소스 파서 주입 및 호환 Web Component 활용
 * **`EpubParser` / `ZipReader` 단독 사용**: 뷰어를 띄우지 않고 서재 목록에서 EPUB 메타데이터·표지(`book.getCover()`)·목차만 추출하거나, 이미 파싱된 `book` 객체를 `engine.open(book)`에 넘겨 중복 압축 해제를 막을 수 있습니다. (단, 공유 `book`을 넘긴 경우 `engine.destroy()`는 `book`을 해제하지 않으므로 소유자가 `book.dispose()`를 호출해야 합니다.)
 * **외부 URL 차단 및 누락 리소스 정책 주입**: `new EpubParser({ resolverOptions: { blockExternalUrls, handleMissingResources, onUnresolvedResource } })` 또는 `resolverFactory`로 리소스 정책을 구성해 `new EwbEngine({ container, parser })`에 주입하면 코어 수정 없이 외부 네트워크 요청 차단·누락 리소스 안전 정리·진단 알림을 적용할 수 있습니다.
-
-    import { EwbEngine, EpubParser } from './ewb-js/index.js';
-
-    const parser = new EpubParser({
-        resolverOptions: {
-            blockExternalUrls: true,
-            handleMissingResources: true,
-            onUnresolvedResource: ({ kind, rawRef, chapterZipPath }) => {
-                console.warn('미해결/차단 리소스:', kind, rawRef, chapterZipPath);
-            }
-        }
-    });
-
-    const engine = new EwbEngine({
-        container: document.getElementById('viewer-host'),
-        parser
-    });
-
-* **`FoliateCompatView` (`<ewb-compat-view>`)**: 기존 `foliate-view` 호환 인터페이스가 필요한 환경에서 `view.configure()`, `view.open()`, `view.init()`, `view.goTo()`, `view.next()`, `view.prev()`, `view.search()`, `view.renderer.*`를 제공합니다.
+* **`FoliateCompatView` (`<ewb-compat-view>`)**: 기존 `foliate-view` 호환 인터페이스가 필요한 환경에서 `view.configure()`, `view.open()`, `view.init()`, `view.goTo()`, `view.next()`, `view.prev()`, `view.search()`, `view.renderer.*`를 제공하며, `flow`/`max-column-count`/`margin`/`max-inline-size` 속성 반영 및 DOM 탈착 시 `disconnectedCallback()` 자동 정리를 지원합니다.
 
 ---
 
@@ -291,7 +273,7 @@
 #### 라이프사이클 & 플러그인
 * `engine.use(mod)` → `EwbEngine`: 함수형 `(ctx) => teardown?` 또는 객체형 `{ name, setup(ctx), teardown? }` 플러그인 장착 (비동기 `setup` 및 중복 설치 방지 지원)
 * `engine.unuse(modOrName)` → `boolean`: 장착된 플러그인 해제 및 `teardown` 실행
-* `engine.open(source, options)` → `Promise<Book>`: EPUB `File`/`Blob`/`ArrayBuffer`/`Uint8Array` 또는 파싱된 `Book` 열기 (`options`: `{ initialLocation = 0, autoMount = true }`)
+* `engine.open(source, options)` → `Promise<Book | null>`: EPUB `File`/`Blob`/`ArrayBuffer`/`Uint8Array` 또는 파싱된 `Book` 열기 (`options`: `{ initialLocation = 0, autoMount = true }`). 동시 `open()` 경합이나 `destroy()`로 무효화된 호출은 자체 파싱본을 즉시 `dispose()`한 뒤 `null`을 반환합니다.
 * `engine.on(eventName, listener)` → `() => void`: 표준 이벤트 구독 (구독 해제 함수 반환)
 * `engine.off(eventName, listener)` → `void`: 표준 이벤트 구독 해제
 * `engine.destroy()` → `void`: 모든 슬롯, Mod, 외부 생성 프레임, Blob URL, `ResizeObserver` 해제 및 상태 `DESTROYED` 전환
@@ -299,9 +281,9 @@
 #### 이동 & 스크롤 (공통 `source` 출처 계약 지원)
 모든 이동·스크롤 메서드는 선택적으로 `source` 문자열(예: `'keyboard'`, `'mouseWheel'`, `'mouseClick'`, `'touchTap'`, `'touchScroll'`, `'nativeTouch'`, `'touchSwipe'`, `'gamepad'`, `'autoScroll'`, `'tts'`)을 받아 엔진 내부 추적 로그(`EwbEngine:${trigger}(${source})`), `onRelocate` 훅, `relocate` 이벤트 payload에 그대로 전달합니다.
 
-* `engine.goTo(target, options)` → `Promise<Location | null>`: `spineIndex`(숫자), `epubcfi(...)`, `href#id`, `{ spineIndex | index, anchor }`로 이동 (`options`: `{ behavior = 'instant', source = 'api' }`)
-* `engine.nextPage(options)` / `engine.prevPage(options)` → `Promise<Location | null>`: 페이지 이동 (경계 시 `next`는 다음 챕터 `'start'`, `prev`는 이전 챕터 `'end'`로 자동 전환. `options`: `{ distance, lineSnap, behavior, source = 'api' }`)
-* `engine.nextChapter(options)` / `engine.prevChapter(options)` → `Promise<Location | null>`: 챕터 단위 이동 (`options`: `{ position = 'start' | 'end', source = 'api' }`, 두 메서드 모두 기본값 `'start'`)
+* `engine.goTo(target, options)` → `Promise<Location | null>`: `spineIndex`(숫자), `epubcfi(...)`, `href#id`, `{ spineIndex | index, anchor }`로 이동 (`options`: `{ behavior = 'instant', source = 'api' }`, 경로 포함 `href`는 `book.resolveHref()` 우선 해석)
+* `engine.nextPage(options)` / `engine.prevPage(options)` → `Promise<Location | null>`: 페이지 이동 (경계 시 `next`는 다음 챕터 `'start'`, `prev`는 이전 챕터 `'end'`로 자동 전환. 도서의 시작/끝 절대 경계에서 이동할 수 없으면 `relocate`를 발행하지 않고 `null` 반환. `options`: `{ distance, lineSnap, behavior, source = 'api' }`)
+* `engine.nextChapter(options)` / `engine.prevChapter(options)` → `Promise<Location | null>`: 챕터 단위 이동 (도서 시작/끝 경계에서 이동할 수 없으면 `null` 반환. `options`: `{ position = 'start' | 'end', source = 'api' }`, 두 메서드 모두 기본값 `'start'`)
 * `engine.goToPage(pageIndex, behaviorOrOptions, extraOptions)` → `{ moved, currentPage, totalPages } | null`: 현재 챕터 내 0-based 페이지 이동 + `relocate` 발행 (`behaviorOrOptions`는 `'instant'|'smooth'` 문자열 또는 `{ behavior, source }`, `extraOptions`: `{ source = 'api' }`)
 * `engine.goToEnd(options)` → `{ moved, currentPage, totalPages } | null`: 현재 챕터 마지막 페이지 이동(`scrolled` 모드 상단 줄 스냅 포함) + `relocate` 발행 (`options`: `{ source = 'api' }`)
 * `engine.scrollToTarget(target, behaviorOrOptions = 'instant', extraOptions = {})` → `{ success, currentPage, totalPages } | null`: DOM `Range`/`Element` 위치로 이동 + `relocate` 발행 (`behaviorOrOptions`는 문자열 또는 `{ behavior, source }`, `extraOptions`: `{ source = 'api' }`)
@@ -445,11 +427,11 @@
 #### `CfiCodec` & 무상태 비교 헬퍼 (`./ewb-js/layout/CfiCodec.js`)
 * `new CfiCodec()`:
   * `buildSectionCfi(spineIndex, book)` → `string`
-  * `fromRange(spineIndex, range, doc, book)` → `string`
+  * `fromRange(spineIndex, range, doc, book)` → `string` (동일 부모 아래 연속 형제 `Text` 노드의 누적 오프셋 합산 인코딩 지원, `#ewb-core-layout-style`·`#ewb-user-style`·`#ewb-theme-style`·`data-ewb-end-spacer`·`data-ewb-img-lead-spacer` 주입 노드 무시)
   * `parse(cfiString, book)` → `{ raw, spineIndex, isRange, start, end }`
   * `compareStart(cfiA, cfiB, book)` → `-1 | 0 | 1 | null` (`[id]` 힌트 및 Range 끝점 무시, 시작점 좌표만 비교)
   * `isSameStart(cfiA, cfiB, book)` → `boolean`
-  * `resolveRangeInDocument(parsedCfi, doc, { collapseToStart = true })` → `Range | null`
+  * `resolveRangeInDocument(parsedCfi, doc, { collapseToStart = true })` → `Range | null` (연속 형제 `Text` 노드 오프셋 역추적 및 안전 클램핑 지원)
 * 순수 헬퍼 함수:
   * `compareCfiStart(cfiA, cfiB, book)` → `-1 | 0 | 1 | null`
   * `isSameCfiStart(cfiA, cfiB, book)` → `boolean`
@@ -459,26 +441,23 @@
   * 유틸 함수: `normalizeZipPath(rawPath)`, `resolveRelativeZipPath(baseFilePath, relativePath)`, `guessMimeType(filePath)`
   * `new ZipReader({ logger, customUnzip })`: `load(source)`, `resolveEntryKey(path)`, `has(path)`, `listFiles()`, `readBytes(path)`, `readText(path)`, `readBlob(path, mimeType)`, `dispose()`
 * `ResourceResolver`:
-  * `new ResourceResolver({ zipReader, logger = null, blockExternalUrls = false, handleMissingResources = false, onUnresolvedResource = null })`:
-    * `blockExternalUrls`: `true`일 때 `http(s)://` 및 `//` 외부 네트워크 URL 차단 (참고: `javascript:`, `vbscript:`, `data:text/html|application/xhtml+xml|text/javascript|application/javascript` 및 `<embed>`/`<object>`의 `data:image/svg+xml` 등 위험 스킴은 `blockExternalUrls` 설정과 무관하게 항상 차단됨)
-    * `handleMissingResources`: `true`일 때 ZIP 내 누락 리소스를 안전하게 정리하고 마킹 (`data-ewb-missing-resource="true"`, `<link>` 비활성화 및 `href` 제거, 미디어 `src`/`srcset`/`poster`/`data` 및 SVG `href`/`xlink:href` 제거, `<img>`에 `alt` 미지정 시 `'누락된 이미지'` 부여, CSS `url(...)` → `url("data:,")`·`@import` → 주석 치환)
-    * `onUnresolvedResource`: `({ kind, rawRef, chapterZipPath }) => void` 콜백 (`kind`: `'dangerous_scheme' | 'external_url' | 'missing_css_import' | 'missing_css_url' | 'missing_link' | 'missing_media' | 'missing_srcset' | 'missing_poster' | 'missing_object' | 'missing_svg_ref'`)
-  * 메서드: `getBlobUrl(baseFilePath, rawRef, explicitMimeType)`, `resolveStylesheetUrl(baseFilePath, rawCssHref, visitedCssSet)`, `rewriteCssText(cssText, cssFilePath, visitedCssSet)`, `resolveDocumentResources(doc, chapterZipPath)` → `{ rewrittenCount, blockedExternalCount, missingResourceCount }` (`<link[href]>`, `<style>`, `[style]`, `src`, `img[srcset]`/`source[srcset]`, `video[poster]`, `object[data]`, SVG `<image>`/`<use>`/`<feImage>`, `<a[href]>` 위험 스킴 차단 및 `data-ewb-href` 해석 포함), `dispose()`
+  * `new ResourceResolver({ zipReader, logger, blockExternalUrls, handleMissingResources, onUnresolvedResource })`: `getBlobUrl(baseFilePath, rawRef, explicitMimeType)`, `resolveStylesheetUrl(baseFilePath, rawCssHref, visitedCssSet)`, `rewriteCssText(cssText, cssFilePath, visitedCssSet)`, `resolveDocumentResources(doc, chapterZipPath)` → `{ rewrittenCount, blockedExternalCount, missingResourceCount }` (`<style>`·`[style]` 내 차단·누락 건수도 통계에 합산), `dispose()`
+  * `blockExternalUrls: true` 지정 시 `http(s)://`, `//` 및 위험 스킴(`javascript:`, `vbscript:`, `data:text/html`) 리소스 참조를 1-Pass로 차단·기록합니다. (`<a href="http...">` 외부 하이퍼링크는 `onLinkClick` 계약을 위해 유지)
+  * `handleMissingResources: true` 지정 시 ZIP 내 누락 리소스를 `data-ewb-missing-resource="true"`로 표시하고 깨진 속성/CSS 참조를 안전하게 정리합니다.
 * `EpubParser`:
-  * `new EpubParser({ logger = null, hookBus = null, customUnzip = null, resolverFactory = null, resolverOptions = null })`:
-    * `resolverFactory`: `(resolverParams) => ResourceResolver` 커스텀 리졸버 팩토리 (`resolverParams`에는 `{ zipReader, logger, ...resolverOptions }` 전달)
-    * `resolverOptions`: 기본 `ResourceResolver` 생성 시 병합할 옵션 객체 (예: `{ blockExternalUrls: true, handleMissingResources: true, onUnresolvedResource }`)
-  * `parse(source)` → `Promise<Book>` (DRM 검사: `META-INF/rights.xml`, 폰트 난독화 외 암호화 알고리즘, `EncryptionMethod` 없는 `EncryptedData` 발견 시 `err.code = 'DRM_PROTECTED'` 예외, XML 파싱 오류가 있고 `EncryptionMethod`가 없는 `META-INF/encryption.xml` 시 `err.code = 'MALFORMED_ENCRYPTION_XML'` 예외, `container.xml` 폴백 탐색, EPUB3 Nav / EPUB2 NCX / Guide / Spine 목차 해석)
+  * `new EpubParser({ logger, hookBus, customUnzip, resolverFactory, resolverOptions })`: `parse(source)` → `Promise<Book>` (DRM 검사, 폰트 난독화 및 빈 `encryption.xml` 허용, 깨진 `encryption.xml`은 `MALFORMED_ENCRYPTION_XML` 코드 분리, `container.xml` 폴백 탐색, EPUB3 Nav / EPUB2 NCX / Guide / Spine 목차 해석, `hookBus` 주입 시 `runTransform('onTransformHtml', ...)` 연동)
 
 #### `ChapterFrame` · `SlotController` · `PaginatorLayout` · `ViewportSnap`
 * `ChapterFrame`:
-  * `mount({ htmlSource, layoutOptions, userCss, active, initialPosition })`, `ready()`, `activate()`, `deactivate()`, `relayout(layoutOptions, anchorTarget)`, `setUserStyle(cssText)`, `setThemeStyle(cssText)`, `setBackgroundColor(bgColor)`, `syncViewportClipMask({ enabled })`, `getClippingMetrics()`, `getLayoutSnapshot({ forceCapture })`, `getMetrics()`, `getVisibleLines(options)`, `getFirstVisibleLine(options)`, `getLastVisibleLine(options)`, `nextPage(options)`, `prevPage(options)`, `goToPage(pageIndex, behavior)`, `goToEnd()`, `scrollByPixels(deltaPx, behavior)`, `scrollToTarget(target, behavior)`, `destroy()`
+  * `mount({ htmlSource, layoutOptions, userCss, active, initialPosition })`, `ready()`, `activate()`, `deactivate()`, `relayout(layoutOptions, anchorTarget)`, `setPendingLayoutOptions(layoutOptions)`(마운트/렌더링 중 대기 프레임 옵션 동기화), `setUserStyle(cssText)`, `setThemeStyle(cssText)`, `setBackgroundColor(bgColor)`, `syncViewportClipMask({ enabled })`, `getClippingMetrics()`, `getLayoutSnapshot({ forceCapture })`, `getMetrics()`, `getVisibleLines(options)`, `getFirstVisibleLine(options)`, `getLastVisibleLine(options)`, `nextPage(options)`, `prevPage(options)`, `goToPage(pageIndex, behavior)`, `goToEnd()`, `scrollByPixels(deltaPx, behavior)`, `scrollToTarget(target, behavior)`, `destroy()`
   * iframe 박스 스타일은 `_applyIframeBoxStyles()`에서 `transition: 'none'`으로 적용되며, `activate()`/`deactivate()`는 `zIndex`·`opacity`·`visibility`·`pointerEvents`·`aria-hidden`으로 전환합니다(`display: none` 미사용).
   * `scrolled` 모드에서는 `_bindNativeScrollListener()`가 네이티브 스크롤 중 하단 `clipPath` 마스킹을 O(1) 비용으로 해제하고 140ms 정착 후 `onNativeScrollEnd` 훅을 1회 발행합니다(프로그래매틱 스크롤 직후 120ms~450ms 동안은 중복 억제로 유령 `relocate` 방지).
 * `SlotController`:
-  * `setSlotMode('single' | 'triple')`, `getCurrentFrame()`, `forEachFrame(callback)`, `mountChapter(spineIndex, initialPosition)`, `moveChapter('next' | 'prev', { initialPosition })`, `scheduleAdjacentPreload()`, `relayoutAll(layoutOptions, userCss, currentAnchorTarget)`, `destroy()`
+  * `setSlotMode('single' | 'triple')`, `cancelAllPending()`(진행 중 마운트·프리로드 및 슬롯 일괄 무효화/회수), `getCurrentFrame()`, `forEachFrame(callback)`, `mountChapter(spineIndex, initialPosition)`, `moveChapter('next' | 'prev', { initialPosition })`, `scheduleAdjacentPreload()`, `relayoutAll(layoutOptions, userCss, currentAnchorTarget)`, `destroy()`
+  * `_preloadToken` 분리 및 `_promotingFrame` 보호를 통해 `triple → single` 전환 시 진행 중 프리로드의 잔여 프레임 생성을 차단하고, 실패한 프리로드 프레임은 즉시 `destroy()` 회수하며, `_promoteSlot()`이 승격 대기 중인 프리로드 프레임과의 경합 없이 안전하게 전환합니다. `relayoutAll()` 시 마운트 진행 중인 대기 슬롯에도 최신 `userCss`·`layoutOptions`를 전달합니다.
 * `PaginatorLayout`:
   * `applyLayout(layoutOptions)`, `ensureEndSpacer()`, `getScrollElement()`, `getPaginationMetrics()`, `goToPage(pageIndex, behavior)`, `goToEnd()`, `nextPage(options)`, `prevPage(options)`, `scrollByPixels(deltaPx, behavior)`, `scrollToTarget(target, behavior)`, `destroy()`
+  * `_measureActualContentBottom()` 및 `_hasUnreadContentBelow()`에서 텍스트·`img/svg/video/canvas` 외에 비텍스트 자립 요소(`hr`, `audio[controls]`, `iframe`, `object`, `embed`)까지 실측하여 말미 요소 잘림 및 조기 챕터 인계를 방지합니다.
 * `ViewportSnap`:
   * `calculateExactLineHeight(fontSize, lineHeight)`, `calculateLayoutMetrics(params)`, `collectVisibleTextLines(doc, options)`, `getFirstVisibleLine(doc, options)`, `getLastVisibleLine(doc, options)`, `calculateScrolledLineSnapDelta(doc, direction, pageHeight, exactLineHeightPx)`
 
@@ -490,7 +469,8 @@
 
 #### `FoliateCompatView` (`./ewb-js/bridge/FoliateCompatView.js`)
 * 커스텀 엘리먼트 `<ewb-compat-view>` 자동 등록 (`registerCompatElement(tagName = 'ewb-compat-view')`)
-* 감시 속성: `flow`, `max-column-count`, `max-inline-size`, `margin`
+* 감시 속성: `flow`, `max-column-count`, `max-inline-size`, `margin` (1/2/4값 px 여백 및 최대 줄폭 여백 보정 반영)
+* 수명주기 정리: `disconnectedCallback()`에서 마이크로태스크 연결 재확인 후 실제 DOM 탈착 시 자동으로 `close()` 호출
 * 공개 메서드·프로퍼티: `configure(options)`, `open(source)`, `init({ lastLocation })`, `goTo(target)`, `next(distance)`, `prev(distance)`, `goRight()`, `goLeft()`, `setStyles(cssText)`, `getLocation()`, `search({ query })`, `close()`, `flow`, `book`, `renderer` (`index`, `page`, `pages`, `atStart`, `atEnd`, `size`, `start`, `viewSize`, `spread`, `columnCount`, `scrollTop`, `shadowRoot.getElementById('container')`, `getContents()`, `relayout()`, `render()`, `scrollBy()`, `scrollToAnchor()`, `next()`, `prev()`)
 
 ---
@@ -511,7 +491,7 @@
 5. **오류 격리 범위 이해**
    * `HookBus`와 `EwbEngine`은 등록된 훅·이벤트·`setup`/`teardown` 예외를 포착해 타 모듈에 전파하지 않습니다. 단, 모드 내부에서 직접 등록한 `setTimeout` / `setInterval` / `requestAnimationFrame` 콜백은 자체 `try/catch`와 파괴 가드로 방어해야 합니다.
 6. **독립 `EpubParser` 직접 생성 시 참고**
-   * `onTransformHtml` 파이프라인은 `EwbEngine`의 `ChapterFrame` 마운트 흐름에서 `HookBus.runTransform`을 통해 동작합니다. `EpubParser`를 단독으로 사용할 때는 `HookBus`를 직접 주입하지 말고 파싱된 `section.loadHtml()` 결과를 직접 변환하세요.
+   * `onTransformHtml` 파이프라인은 `EwbEngine`의 `ChapterFrame` 마운트 흐름에서 `HookBus.runTransform`을 통해 동작합니다. `EpubParser`를 단독으로 사용할 때는 `hookBus`를 전달해 `runTransform('onTransformHtml', ...)`을 연동하거나 파싱된 `section.loadHtml()` 결과를 직접 변환할 수 있으며, `EwbEngine`에 전달하는 커스텀 `parser`에는 중복 변환을 막기 위해 `hookBus`를 함께 주입하지 마세요.
 
 ---
 
@@ -524,7 +504,8 @@
 | **기존 API 유지** | `EwbEngine` 기본 메서드 · 이벤트 · `HookBus` 기존 훅 | `open`, `goTo`, `nextPage`, `prevPage`, `setLayoutOptions`, `setUserCss`, `search`, `load`/`relocate` 이벤트 및 `behavior` 문자열 인자 계약 그대로 유지 |
 | **신규 API 추가** | 입력 출처(`source`) 전파 계약 · `onNativeScrollEnd` 훅 | 이동·스크롤·재조판 메서드에 `{ source }` 전달 시 `EwbEngine` 로그와 `relocate` / `onRelocate` payload에 `trigger`와 함께 `source` 제공 (`goToPage`/`scrollToTarget`/`scrollByPixels`/`scrollByLines`는 기존 `behavior` 문자열 2번째 인자와 `{ behavior, source }` 객체 및 3번째 인자 `extraOptions` 모두 수용), `scrolled` 네이티브 스크롤 정착 시 `onNativeScrollEnd` 발행 (`HookBus` 총 12대 훅) |
 | **신규 API 추가** | 부트스트랩 & 테마 & 계측 & CFI 유틸 API | `createEpubEngine({ mods })`, `autoResize` 옵션, `setTheme`/`getTheme`/`getThemeCss`, `getClippingMetrics`, `ctx.getLayoutSnapshot`, `ctx.measurePureBaseline`, `ctx.loadChapterHtml`, `ctx.getContainer`, `ctx.getState`, `ctx.unuse`, `ctx.listApis`, `compareCfiStart`/`isSameCfiStart` |
-| **신규 API 추가** | `ResourceResolver` 보안·누락 정책 & `EpubParser` 리졸버 주입 | `ResourceResolver`의 `blockExternalUrls`, `handleMissingResources`, `onUnresolvedResource` 옵션 및 `resolveDocumentResources()`의 `{ rewrittenCount, blockedExternalCount, missingResourceCount }` 반환 계약 추가 (`img[srcset]`/`source[srcset]`, SVG 참조, 위험 스킴 차단 포함). `EpubParser`에 `resolverFactory`·`resolverOptions` 주입 옵션 및 `DRM_PROTECTED` / `MALFORMED_ENCRYPTION_XML` 오류 코드 구분 추가 |
+| **신규 API 추가** | `EpubParser` / `ResourceResolver` 호환·보안 확장 옵션 & 통계 | `EpubParser({ resolverFactory, resolverOptions })` 및 `_checkDrmProtection`의 `MALFORMED_ENCRYPTION_XML` 코드 분리, `ResourceResolver({ blockExternalUrls, handleMissingResources, onUnresolvedResource })` 및 `resolveDocumentResources` 반환 필드(`blockedExternalCount`, `missingResourceCount`, `<style>`·`[style]` 합산 포함) 추가 |
+| **신규 API 추가 / 보강** | 슬롯·프레임 동시성 & 경계·CFI·브릿지 안정화 | `SlotController.cancelAllPending()` 및 `_preloadToken`/`_promotingFrame` 경합 방어, `ChapterFrame.setPendingLayoutOptions()`, `EwbEngine.open()` 무효화 시 `null` 반환 및 책 시작/끝 절대 경계 무이동 시 `null` 반환, `CfiCodec`의 `#ewb-theme-style`·`data-ewb-img-lead-spacer` 제외 및 분할 텍스트 오프셋 보정, `PaginatorLayout`의 비텍스트 말미 요소 계측, `FoliateCompatView`의 `margin`/`max-inline-size` 및 `disconnectedCallback()` 자동 정리 추가 |
 | **동작/권장 전환** | `setUserCss()` 내 색상 지정 ➔ `setTheme()` 분리 | 기존에는 `userCss`에 배경/글자색을 함께 넣었으나, `setTheme()`로 색상을 분리하면 폰트·문단 설정을 유지한 채 재조판 없이 0ms 테마 전환 가능 |
 | **동작/권장 전환** | `ChapterFrame` 전환 트랜지션 제거 (`transition: 'none'`) | 기존 `opacity 140ms ease-out` 트랜지션을 제거하여 챕터 스왑 시에도 일반 페이지 넘김과 동일한 즉각(`0ms`) 전환으로 동작 |
 | **동작/권장 전환** | `skipLeadingBlankLines` 기본값 | 생성자 기본값은 `false`이며, `scrolled` 페이지 이동 시 상단 2.5줄 이하 빈 여백 스킵이 필요하면 명시적으로 `skipLeadingBlankLines: true` 전달 |

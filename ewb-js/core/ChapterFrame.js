@@ -570,6 +570,25 @@ export class ChapterFrame {
     }
 
     /**
+     * 마운트·렌더링 진행 중(`IDLE`/`MOUNTING`/`RENDERING`) 변경된 최신 레이아웃 옵션을 대기 프레임에 동기화합니다.
+     * - 이미 완료(`READY`)되었거나 실패·파괴 상태에서는 상태를 덮어쓰지 않고 무시합니다.
+     * @param {Object} [layoutOptions={}]
+     * @returns {void}
+     */
+    setPendingLayoutOptions(layoutOptions = {}) {
+        if (
+            this.isDestroyed ||
+            this.state === FrameState.READY ||
+            this.state === FrameState.FAILED ||
+            !layoutOptions ||
+            typeof layoutOptions !== 'object'
+        ) {
+            return;
+        }
+        this._lastLayoutOptions = { ...this._lastLayoutOptions, ...layoutOptions };
+    }
+
+    /**
      * 사용자 폰트/문단 CSS를 주입하거나 갱신합니다.
      * @param {string} cssText
      */

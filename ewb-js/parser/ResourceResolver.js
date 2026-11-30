@@ -150,13 +150,15 @@ export class ResourceResolver {
     }
 
     /**
-     * CSS 텍스트 내의 @import 및 url(...) 참조를 Blob URL로 치환합니다.
-     * @param {string} cssText - 원본 CSS 문자열
-     * @param {string} cssFilePath - 해당 CSS(또는 인라인 스타일 문서)의 ZIP 기준 경로
-     * @param {Set<string>} [visitedCssSet=new Set()] - 순환 참조 방지 세트
-     * @returns {string} 치환된 CSS 문자열
+     * CSS 텍스트 내의 @import 및 url(...) 참조를 치환하며 선택적으로 차단/누락 통계를 누적합니다.
+     * @param {string} cssText
+     * @param {string} cssFilePath
+     * @param {Set<string>} [visitedCssSet=new Set()]
+     * @param {{ blockedExternalCount: number, missingResourceCount: number }|null} [stats=null]
+     * @returns {string}
+     * @private
      */
-    rewriteCssText(cssText, cssFilePath, visitedCssSet = new Set()) {
+    _rewriteCssTextWithStats(cssText, cssFilePath, visitedCssSet = new Set(), stats = null) {
         if (!cssText || typeof cssText !== 'string' || this._isDisposed) return cssText || '';
 
         // 1. @import url("...") 또는 @import "..." 처리
@@ -166,6 +168,7 @@ export class ResourceResolver {
                 const targetHref = (urlHref || strHref || '').trim();
                 const blockCheck = this._checkBlockedRef(targetHref);
                 if (blockCheck.blocked) {
+                    if (stats) stats.blockedExternalCount++;
                     this._notifyUnresolved(blockCheck.reason, targetHref, cssFilePath);
                     return '/* [EWB blocked external @import] */';
                 }
@@ -175,6 +178,7 @@ export class ResourceResolver {
                 const resolvedUrl = this.resolveStylesheetUrl(cssFilePath, targetHref, visitedCssSet);
                 if (!resolvedUrl) {
                     if (this.handleMissingResources) {
+                        if (stats) stats.missingResourceCount++;
                         this._notifyUnresolved('missing_css_import', targetHref, cssFilePath);
                         return '/* [EWB missing @import] */';
                     }
@@ -191,6 +195,7 @@ export class ResourceResolver {
                 const trimmed = (rawUrl || '').trim();
                 const blockCheck = this._checkBlockedRef(trimmed);
                 if (blockCheck.blocked) {
+                    if (stats) stats.blockedExternalCount++;
                     this._notifyUnresolved(blockCheck.reason, trimmed, cssFilePath);
                     return 'url("data:,")';
                 }
@@ -199,6 +204,7 @@ export class ResourceResolver {
                 }
                 const blobUrl = this.getBlobUrl(cssFilePath, trimmed);
                 if (!blobUrl && this.handleMissingResources) {
+                    if (stats) stats.missingResourceCount++;
                     this._notifyUnresolved('missing_css_url', trimmed, cssFilePath);
                     return 'url("data:,")';
                 }
@@ -207,6 +213,17 @@ export class ResourceResolver {
         );
 
         return output;
+    }
+
+    /**
+     * CSS 텍스트 내의 @import 및 url(...) 참조를 Blob URL로 치환합니다.
+     * @param {string} cssText - 원본 CSS 문자열
+     * @param {string} cssFilePath - 해당 CSS(또는 인라인 스타일 문서)의 ZIP 기준 경로
+     * @param {Set<string>} [visitedCssSet=new Set()] - 순환 참조 방지 세트
+     * @returns {string} 치환된 CSS 문자열
+     */
+    rewriteCssText(cssText, cssFilePath, visitedCssSet = new Set()) {
+        return this._rewriteCssTextWithStats(cssText, cssFilePath, visitedCssSet, null);
     }
 
     /**
@@ -264,7 +281,10 @@ export class ResourceResolver {
         for (const styleTag of styleTags) {
             const rawCss = styleTag.textContent || '';
             if (/url\s*\(|@import/i.test(rawCss)) {
-                const rewrittenCss = this.rewriteCssText(rawCss, chapterZipPath);
+                const cssStats = { blockedExternalCount: 0, missingResourceCount: 0 };
+                const rewrittenCss = this._rewriteCssTextWithStats(rawCss, chapterZipPath, new Set(), cssStats);
+                blockedExternalCount += cssStats.blockedExternalCount;
+                missingResourceCount += cssStats.missingResourceCount;
                 if (rewrittenCss !== rawCss) {
                     styleTag.textContent = rewrittenCss;
                     rewrittenCount++;
@@ -277,7 +297,10 @@ export class ResourceResolver {
         for (const el of inlineStyledEls) {
             const rawStyle = el.getAttribute('style') || '';
             if (!/url\s*\(/i.test(rawStyle)) continue;
-            const rewrittenStyle = this.rewriteCssText(rawStyle, chapterZipPath);
+            const cssStats = { blockedExternalCount: 0, missingResourceCount: 0 };
+            const rewrittenStyle = this._rewriteCssTextWithStats(rawStyle, chapterZipPath, new Set(), cssStats);
+            blockedExternalCount += cssStats.blockedExternalCount;
+            missingResourceCount += cssStats.missingResourceCount;
             if (rewrittenStyle !== rawStyle) {
                 el.setAttribute('style', rewrittenStyle);
                 rewrittenCount++;

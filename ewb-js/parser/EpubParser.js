@@ -566,11 +566,20 @@ export class EpubParser {
                 throw new Error(`Chapter resource not found in EPUB: ${item.href}`);
             }
             if (this.hookBus) {
-                return await this.hookBus.pipe('transformHtml', rawHtml, {
-                    index,
-                    href: item.href,
-                    id: item.id
-                });
+                if (typeof this.hookBus.runTransform === 'function') {
+                    return await this.hookBus.runTransform('onTransformHtml', rawHtml, {
+                        spineIndex: index,
+                        href: item.href,
+                        id: item.id
+                    });
+                }
+                if (typeof this.hookBus.pipe === 'function') {
+                    return await this.hookBus.pipe('transformHtml', rawHtml, {
+                        index,
+                        href: item.href,
+                        id: item.id
+                    });
+                }
             }
             return rawHtml;
         };

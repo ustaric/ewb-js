@@ -3,7 +3,7 @@
  * - 🎛️ [모드 선택 내장] slotMode: 'single' | 'triple' 옵션으로 경량 1슬롯과 3챕터 사전 대기 자유 전환
  * - ⚡ [0ms 무중단 전환] 대기 중인 Frame이 READY면 DOM 이동 없이 활성화/비활성화 포인터만 스왑
  * - 🎯 [진입 위치 지정] moveChapter(direction, { initialPosition })로 챕터 점프('start')와 페이지 경계 넘김('end') 구분
- * - 🛡️ [연타 방어] 마운트 진행 중인 슬롯 도달 시 ready() 대기 후 전환해 빈 화면 원천 차단
+ * - 🛡️ [연타·레이스 방어] 마운트 진행 중인 슬롯 도달 시 ready() 대기(_promotingFrame 보호), _preloadToken 분리 및 실패/무효 프레임 즉시 회수
  * - 🧹 [슬라이딩 GC] 지나간 원거리 슬롯(현재±2 이상)은 유휴 시간에 안전 해제해 메모리 3챕터 이하 유지
  * - 📋 [슬롯/프리로드 추적] setSlotMode, mountChapter, moveChapter, scheduleAdjacentPreload 예약·가동 전 구간 4대 컨텍스트 trace 탑재
  * 파일 경로: web/ewb-js/core/SlotController.js
@@ -47,6 +47,8 @@ export class SlotController {
         this.nextFrame = null;
 
         this._sessionToken = 0;
+        this._preloadToken = 0;
+        this._promotingFrame = null;
         this._preloadTimer = null;
         this._isIdleCallback = false;
         this._isTransitioning = false;
@@ -54,7 +56,7 @@ export class SlotController {
     }
 
     /**
-     * 실행 중 슬롯 모드를 변경합니다. ('single' 전환 시 대기 슬롯 즉시 소독)
+     * 실행 중 슬롯 모드를 변경합니다. ('single' 전환 시 대기 슬롯 및 진행 중 프리로드 즉시 소독)
      * @param {'single'|'triple'} mode
      */
     setSlotMode(mode) {
@@ -81,6 +83,28 @@ export class SlotController {
         } else if (this.currentFrame && this.currentFrame.state === FrameState.READY) {
             this.scheduleAdjacentPreload();
         }
+    }
+
+    /**
+     * 진행 중인 마운트·프리로드 예약과 모든 슬롯 자원을 즉시 무효화하고 회수합니다.
+     * @returns {void}
+     */
+    cancelAllPending() {
+        if (this._isDestroyed) return;
+        this._sessionToken++;
+        this._promotingFrame = null;
+        this._isTransitioning = false;
+        this._cancelPreloadSchedule();
+        this._destroyAllFrames();
+
+        this.logger?.trace?.({
+            scope: 'SlotController',
+            action: 'cancelAllPending',
+            caller: 'SlotController:cancelAllPending',
+            state: 'IDLE',
+            delta: `slotMode=${this.slotMode}`,
+            result: 'pending timers and slots cleared'
+        });
     }
 
     /**
@@ -150,15 +174,26 @@ export class SlotController {
         const frame = this._createFrame(targetIdx);
         this.currentFrame = frame;
 
-        await frame.mount({
-            htmlSource: () => this.loadChapterHtml(targetIdx),
-            layoutOptions: this.getLayoutOptions(),
-            userCss: this.getUserCss(),
-            active: true,
-            initialPosition
-        });
+        try {
+            await frame.mount({
+                htmlSource: () => this.loadChapterHtml(targetIdx),
+                layoutOptions: this.getLayoutOptions(),
+                userCss: this.getUserCss(),
+                active: true,
+                initialPosition
+            });
+        } catch (err) {
+            if (this.currentFrame === frame) {
+                this.currentFrame = null;
+            }
+            this._destroyFrame(frame);
+            throw err;
+        }
 
         if (token !== this._sessionToken || this._isDestroyed) {
+            if (this.currentFrame === frame) {
+                this.currentFrame = null;
+            }
             this._destroyFrame(frame);
             return null;
         }
@@ -194,24 +229,31 @@ export class SlotController {
             return null;
         }
 
-        // 외부 모드(HookBus)가 경계 전환을 가로채고 싶은 경우 양보
-        if (this.hookBus && typeof this.hookBus.emitAsync === 'function') {
-            const hookResult = await this.hookBus.emitAsync('onBoundaryReached', {
-                direction,
-                currentIndex: currentIdx,
-                targetIndex: targetIdx,
-                currentFrame: this.currentFrame
-            });
-            if (hookResult && hookResult.handled) {
-                return this.currentFrame;
-            }
-        }
-
         this._isTransitioning = true;
-        const token = ++this._sessionToken;
-        this._cancelPreloadSchedule();
 
         try {
+            // 외부 모드(HookBus)가 경계 전환을 가로채고 싶은 경우 양보
+            if (this.hookBus && typeof this.hookBus.emitAsync === 'function') {
+                const hookResult = await this.hookBus.emitAsync('onBoundaryReached', {
+                    direction,
+                    currentIndex: currentIdx,
+                    targetIndex: targetIdx,
+                    currentFrame: this.currentFrame
+                });
+                if (this._isDestroyed) {
+                    return null;
+                }
+                if (hookResult && hookResult.handled) {
+                    return this.currentFrame;
+                }
+                if (!this.currentFrame || this.currentFrame.spineIndex !== currentIdx) {
+                    return null;
+                }
+            }
+
+            const token = ++this._sessionToken;
+            this._cancelPreloadSchedule();
+
             const candidate = direction === 'next' ? this.nextFrame : this.prevFrame;
             const defaultPos = direction === 'next' ? 'start' : 'end';
             const targetPos = (options.initialPosition === 'start' || options.initialPosition === 'end')
@@ -255,9 +297,16 @@ export class SlotController {
         const candidate = role === 'next' ? this.nextFrame : this.prevFrame;
         if (!candidate || candidate.isDestroyed) return null;
 
-        // 아직 마운트/렌더링 중이면 ready() 완료까지 대기 (빈 화면 방지)
+        // 아직 마운트/렌더링 중이면 ready() 완료까지 대기 (빈 화면 및 runPreload 조기 파기 방지)
         if (candidate.state !== FrameState.READY) {
-            await candidate.ready();
+            this._promotingFrame = candidate;
+            try {
+                await candidate.ready();
+            } finally {
+                if (this._promotingFrame === candidate) {
+                    this._promotingFrame = null;
+                }
+            }
         }
         if (token !== this._sessionToken || this._isDestroyed || candidate.isDestroyed) {
             return null;
@@ -332,19 +381,27 @@ export class SlotController {
 
         this._cancelPreloadSchedule();
         const token = this._sessionToken;
+        const preloadToken = this._preloadToken;
         const currentIdx = this.currentFrame.spineIndex;
         const spineCount = this.getSpineCount();
 
+        const isPreloadStillValid = () => (
+            !this._isDestroyed &&
+            token === this._sessionToken &&
+            preloadToken === this._preloadToken &&
+            this.slotMode === 'triple'
+        );
+
         const runPreload = async () => {
             this._preloadTimer = null;
-            if (this._isDestroyed || token !== this._sessionToken) {
+            if (!isPreloadStillValid()) {
                 this.logger?.trace?.({
                     scope: 'SlotController',
                     action: 'preloadAbort',
                     caller: 'SlotController:runPreload',
                     state: 'CANCELLED',
                     delta: `slotMode=${this.slotMode}, current=${currentIdx}`,
-                    result: 'stale token or destroyed'
+                    result: 'stale token, slotMode changed, or destroyed'
                 });
                 return;
             }
@@ -372,6 +429,14 @@ export class SlotController {
                         active: false,
                         initialPosition: 'start'
                     });
+                    if (!isPreloadStillValid()) {
+                        const isBeingPromoted = this._promotingFrame === nextF || this.currentFrame === nextF;
+                        if (!isBeingPromoted) {
+                            if (this.nextFrame === nextF) this.nextFrame = null;
+                            this._destroyFrame(nextF);
+                        }
+                        return;
+                    }
                     this.logger?.trace?.({
                         scope: 'SlotController',
                         action: 'preloadNextReady',
@@ -382,6 +447,7 @@ export class SlotController {
                     });
                 } catch (e) {
                     if (this.nextFrame === nextF) this.nextFrame = null;
+                    this._destroyFrame(nextF);
                     this.logger?.trace?.({
                         scope: 'SlotController',
                         action: 'preloadNextFail',
@@ -393,7 +459,7 @@ export class SlotController {
                 }
             }
 
-            if (this._isDestroyed || token !== this._sessionToken) return;
+            if (!isPreloadStillValid()) return;
 
             // 2순위: 이전 챕터 마지막 페이지 대기
             const prevIdx = currentIdx - 1;
@@ -409,6 +475,14 @@ export class SlotController {
                         active: false,
                         initialPosition: 'end'
                     });
+                    if (!isPreloadStillValid()) {
+                        const isBeingPromoted = this._promotingFrame === prevF || this.currentFrame === prevF;
+                        if (!isBeingPromoted) {
+                            if (this.prevFrame === prevF) this.prevFrame = null;
+                            this._destroyFrame(prevF);
+                        }
+                        return;
+                    }
                     this.logger?.trace?.({
                         scope: 'SlotController',
                         action: 'preloadPrevReady',
@@ -419,6 +493,7 @@ export class SlotController {
                     });
                 } catch (e) {
                     if (this.prevFrame === prevF) this.prevFrame = null;
+                    this._destroyFrame(prevF);
                     this.logger?.trace?.({
                         scope: 'SlotController',
                         action: 'preloadPrevFail',
@@ -463,15 +538,23 @@ export class SlotController {
             this.currentFrame.setUserStyle(userCss);
             this.currentFrame.relayout(layoutOptions, currentAnchorTarget);
         }
-        if (this.nextFrame && !this.nextFrame.isDestroyed && this.nextFrame.state === FrameState.READY) {
+        if (this.nextFrame && !this.nextFrame.isDestroyed) {
             this.nextFrame.setUserStyle(userCss);
-            this.nextFrame.relayout(layoutOptions, null);
-            this.nextFrame.goToPage(0, 'instant');
+            if (this.nextFrame.state === FrameState.READY) {
+                this.nextFrame.relayout(layoutOptions, null);
+                this.nextFrame.goToPage(0, 'instant');
+            } else {
+                this.nextFrame.setPendingLayoutOptions?.(layoutOptions);
+            }
         }
-        if (this.prevFrame && !this.prevFrame.isDestroyed && this.prevFrame.state === FrameState.READY) {
+        if (this.prevFrame && !this.prevFrame.isDestroyed) {
             this.prevFrame.setUserStyle(userCss);
-            this.prevFrame.relayout(layoutOptions, null);
-            this.prevFrame.goToEnd();
+            if (this.prevFrame.state === FrameState.READY) {
+                this.prevFrame.relayout(layoutOptions, null);
+                this.prevFrame.goToEnd();
+            } else {
+                this.prevFrame.setPendingLayoutOptions?.(layoutOptions);
+            }
         }
     }
 
@@ -490,10 +573,11 @@ export class SlotController {
     }
 
     /**
-     * 예약된 프리로드 타이머를 취소합니다.
+     * 예약된 프리로드 타이머를 취소하고 진행 중 프리로드 토큰을 무효화합니다.
      * @private
      */
     _cancelPreloadSchedule() {
+        this._preloadToken++;
         if (!this._preloadTimer) return;
         if (this._isIdleCallback && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
             window.cancelIdleCallback(this._preloadTimer);
@@ -533,6 +617,7 @@ export class SlotController {
         if (this._isDestroyed) return;
         this._isDestroyed = true;
         this._sessionToken++;
+        this._promotingFrame = null;
         this.logger?.trace?.({
             scope: 'SlotController',
             action: 'destroy',

@@ -9,16 +9,16 @@
 ## 주요 특징
 
 - **독립 iframe 격리 렌더링 (`ChapterFrame`)**: 각 챕터(Spine)를 독립 iframe으로 마운트해 챕터 간 CSS 오염을 막고 표준 EPUB CFI 무결성을 유지합니다.
-- **단일 / 트리플 슬롯 전환 (`SlotController`)**: `slotMode: 'triple'`(현재 ± 1 챕터 유휴 사전 조판으로 0ms 전환)과 경량 `'single'` 모드를 생성자나 런타임에서 자유롭게 전환할 수 있습니다.
+- **단일 / 트리플 슬롯 전환 & 경합 방어 (`SlotController`)**: `slotMode: 'triple'`(현재 ± 1 챕터 유휴 사전 조판으로 0ms 전환)과 경량 `'single'` 모드를 생성자나 런타임에서 자유롭게 전환할 수 있으며, 프리로드 실패 프레임 즉시 회수·승격 중 프레임 보호·마운트 중 대기 슬롯 설정 동기화를 내장합니다.
 - **짝수 베이스라인 조판 & 한 줄 스냅 (`ViewportSnap`, `PaginatorLayout`)**:
   - `paginated` 모드: 1단/2단(`auto`, `single`, `double`) CSS Multi-column 조판 및 2단 마지막 페이지 홀수 컬럼 여백 보정
-  - `scrolled` 모드: 가용 높이 기반 정수 줄 높이 스냅, 상단 소형 빈 줄 스킵(`skipLeadingBlankLines`), 하단 걸침 줄 `clip-path` 마스킹, 정수배 End Spacer 마감 및 네이티브 스크롤 140ms 정착 동기화(`onNativeScrollEnd`)
+  - `scrolled` 모드: 가용 높이 기반 정수 줄 높이 스냅, 상단 소형 빈 줄 스킵(`skipLeadingBlankLines`), 하단 걸침 줄 `clip-path` 마스킹, 텍스트 및 비텍스트 말미 요소(`hr`, `audio[controls]`, `iframe`, `object`, `embed`) 실측 기반 정수배 End Spacer 마감, 네이티브 스크롤 140ms 정착 동기화(`onNativeScrollEnd`)
 - **스타일·테마 3계층 분리**: 코어 레이아웃(`#ewb-core-layout-style`), 사용자 타이포그래피(`#ewb-user-style`), 색상 테마(`#ewb-theme-style`)가 분리되어 `setTheme()` 호출 시 재조판 없이 0ms 색상 전환이 가능합니다.
 - **입력 출처(`source`) 전파 계약**: 이동·스크롤·재조판 API가 선택적 `source` 식별자(`'keyboard'`, `'mouseWheel'`, `'touchTap'`, `'touchScroll'`, `'nativeTouch'`, `'gamepad'`, `'autoScroll'`, `'tts'` 등)를 수용해 엔진 추적 로그와 `relocate` / `onRelocate` payload에 `trigger` + `source`를 일관 전달합니다.
 - **Mod/Plugin 확장 아키텍처 (`HookBus`, `EngineContext`)**: 12개 라이프사이클 훅(`priority` 정렬 및 인터셉트 지원), `registerApi()` / `getApi()` 공용 API 레지스트리 및 순수 기준 비교 계측(`getLayoutSnapshot()`, `measurePureBaseline()`)을 제공합니다.
-- **EPUB 2.0 / 3.0 표준 파싱, 리소스 보안 정책 & 자동 GC (`ZipReader`, `EpubParser`, `ResourceResolver`)**: `fflate` 기반 ZIP 해제, `container.xml` → `OPF` → `Nav`/`NCX` 파싱, DRM 및 손상 `encryption.xml` 구분(`DRM_PROTECTED` / `MALFORMED_ENCRYPTION_XML`), CSS `@import`/`url()`·`srcset`·SVG 참조의 재귀 Blob 치환, 위험 스킴(`javascript:`, `vbscript:`, 위험 `data:`) 상시 차단, 선택적 외부 URL 차단(`blockExternalUrls`)·누락 리소스 안전 정리(`handleMissingResources`)·미해결 알림(`onUnresolvedResource`) 및 `destroy()` 시 일괄 `URL.revokeObjectURL()` 정리를 수행합니다.
-- **표준 EPUB CFI 코덱 (`CfiCodec`)**: 단일 점 CFI, 2분할/3분할 범위 CFI 인코딩·디코딩, `[id]` 힌트 기반 DOM Range 복원 및 시작점 비교 헬퍼(`compareCfiStart`, `isSameCfiStart`)를 지원합니다.
-- **Foliate 호환 브릿지 (`FoliateCompatView`)**: 기존 `foliate-view` 호출 코드에서 점진적으로 전환할 수 있도록 `<ewb-compat-view>` Web Component 어댑터를 기본 내장합니다.
+- **EPUB 2.0 / 3.0 표준 파싱, 리소스 보안 정책 & 자동 GC (`ZipReader`, `EpubParser`, `ResourceResolver`)**: `fflate` 기반 ZIP 해제, `container.xml` → `OPF` → `Nav`/`NCX` 파싱, DRM 및 손상 `encryption.xml` 구분(`DRM_PROTECTED` / `MALFORMED_ENCRYPTION_XML`), CSS `@import`/`url()`·`srcset`·SVG 참조의 재귀 Blob 치환, 위험 스킴(`javascript:`, `vbscript:`, 위험 `data:`) 상시 차단, 선택적 외부 URL 차단(`blockExternalUrls`)·누락 리소스 안전 정리(`handleMissingResources`)·미해결 알림(`onUnresolvedResource`, `<style>`/`[style]` 통계 포함) 및 `destroy()` 시 일괄 `URL.revokeObjectURL()` 정리를 수행합니다.
+- **표준 EPUB CFI 코덱 (`CfiCodec`)**: 단일 점 CFI, 2분할/3분할 범위 CFI 인코딩·디코딩, `[id]` 힌트 기반 DOM Range 복원, 엔진/조판 주입 노드 제외 및 연속 형제 텍스트 노드 누적 오프셋 보정, 시작점 비교 헬퍼(`compareCfiStart`, `isSameCfiStart`)를 지원합니다.
+- **Foliate 호환 브릿지 (`FoliateCompatView`)**: 기존 `foliate-view` 호출 코드에서 점진적으로 전환할 수 있도록 `flow`/`max-column-count`/`margin`/`max-inline-size` 속성 및 `disconnectedCallback()` 자동 정리까지 지원하는 `<ewb-compat-view>` Web Component 어댑터를 기본 내장합니다.
 
 ---
 
@@ -296,7 +296,7 @@
 
 ## Foliate 호환 브릿지 (`FoliateCompatView`)
 
-기존 `foliate-view` 기반 앱에서 `open()`, `init()`, `goTo()`, `next()`, `prev()`, `search()`, `renderer.*` 인터페이스를 유지한 채 `EwbEngine`으로 전환하려면 `FoliateCompatView`를 사용합니다.
+기존 `foliate-view` 기반 앱에서 `open()`, `init()`, `goTo()`, `next()`, `prev()`, `search()`, `renderer.*` 인터페이스를 유지한 채 `EwbEngine`으로 전환하려면 `FoliateCompatView`를 사용합니다. (`margin`, `max-inline-size` 속성 및 DOM 제거 시 자동 `close()` 지원)
 
     import './ewb-js/bridge/FoliateCompatView.js';
 
@@ -347,4 +347,3 @@ AI는 사전에 정의된 개발 규칙과 프로젝트 운영 지침에 따라 
 개발자는 프로젝트의 목표와 개발 원칙을 정의하고, AI의 분석 결과와 수정 제안을 검토하여 주요 기술적 의사결정 및 변경 사항을 승인했습니다. 특히 사전 협의와 승인 없이는 기존 코드나 합의되지 않은 동작을 임의로 변경하지 않도록 승인 기반 개발 절차를 적용했습니다.
 
 AI의 분석 및 구현 역량과 개발자의 기획·감독·의사결정을 결합한 AI 협업 개발 프로젝트입니다.
-
