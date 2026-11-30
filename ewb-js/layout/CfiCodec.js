@@ -1,6 +1,6 @@
 /**
  * 🧭 국제 표준 EPUB CFI 인코더/디코더 및 DOM Range 좌표 변환기 (CfiCodec)
- * - 📜 [표준 규격 준수] epubcfi(/6/{spineStep}!/4/...:offset), 3분할 범위 CFI(common,start,end) 및 2분할 범위 CFI 완벽 지원
+ * - 📜 [표준 규격 준수] epubcfi(/6/{spineStep}!/4/...:offset), 3분할 범위 CFI(common,start,end) 및 [;s=b]/[pre,post] 어서션 파싱 지원
  * - 🛡️ [안전 복원] [id] 힌트 폴백, 오프셋 범위 클램핑(IndexSizeError 방지), 엔진/조판 주입 요소 무시 및 분할 텍스트 오프셋 보정 탑재
  * - 📐 [무의존성 좌표 비교] compareCfiStart / isSameCfiStart로 Range·Point·[id] 힌트 차이 없이 시작점 정밀 비교 지원
  * - 🔌 [무의존성 순수 모듈] 외부 라이브러리 없이 표준 DOM Node/Range API만으로 동작
@@ -22,7 +22,72 @@ function isEngineInjectedNode(node) {
 }
 
 /**
- * 단일 CFI 로컬 스텝 문자열(`/4/2[id]/1:offset`)을 파싱합니다.
+ * 대괄호(`[...]`)와 `^` 이스케이프 밖의 최상위 쉼표(`,`) 기준으로만 CFI 로컬 경로를 분할합니다.
+ * - `[pre,post]` 텍스트 어서션 내부의 쉼표로 인해 3분할 범위 CFI가 깨지는 현상을 차단합니다.
+ * @param {string} [str='']
+ * @returns {string[]}
+ */
+function splitCfiTopLevelCommas(str = '') {
+    const parts = [];
+    let current = '';
+    let bracketDepth = 0;
+
+    for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        if (ch === '^' && i + 1 < str.length) {
+            current += ch + str[i + 1];
+            i++;
+            continue;
+        }
+        if (ch === '[') {
+            bracketDepth++;
+        } else if (ch === ']' && bracketDepth > 0) {
+            bracketDepth--;
+        } else if (ch === ',' && bracketDepth === 0) {
+            parts.push(current);
+            current = '';
+            continue;
+        }
+        current += ch;
+    }
+    parts.push(current);
+    return parts;
+}
+
+/**
+ * 대괄호(`[...]`)와 `^` 이스케이프를 보존하며 `/` 기준 스텝 토큰을 분리합니다.
+ * @param {string} [stepPart='']
+ * @returns {string[]}
+ */
+function splitStepTokens(stepPart = '') {
+    const tokens = [];
+    let current = '';
+    let bracketDepth = 0;
+
+    for (let i = 0; i < stepPart.length; i++) {
+        const ch = stepPart[i];
+        if (ch === '^' && i + 1 < stepPart.length) {
+            current += ch + stepPart[i + 1];
+            i++;
+            continue;
+        }
+        if (ch === '[') {
+            bracketDepth++;
+        } else if (ch === ']' && bracketDepth > 0) {
+            bracketDepth--;
+        } else if (ch === '/' && bracketDepth === 0) {
+            if (current) tokens.push(current);
+            current = '';
+            continue;
+        }
+        current += ch;
+    }
+    if (current) tokens.push(current);
+    return tokens;
+}
+
+/**
+ * 단일 CFI 로컬 스텝 문자열(`/4/2[id]/1:offset[;s=b]`)을 파싱합니다.
  * @param {string} [pathStr='']
  * @returns {{ steps: Array<{ index: number, id: string|null }>, offset: number|null }}
  */
@@ -30,13 +95,18 @@ function parseLocalSteps(pathStr = '') {
     const clean = String(pathStr || '').trim();
     if (!clean) return { steps: [], offset: null };
 
-    const [stepPart, offsetPart] = clean.split(':');
-    const offset = offsetPart !== undefined && /^\d+$/.test(offsetPart)
-        ? parseInt(offsetPart, 10)
-        : null;
+    // 대괄호 외부의 꼬리 ':offset[...]' 및 '@x:y' 오프셋 안전 분리
+    let stepPart = clean;
+    let offset = null;
+    const offsetMatch = /:(\d+)(?:\[(?:[^\]^]|\^.)*\])?\s*$/.exec(clean);
+    if (offsetMatch) {
+        offset = parseInt(offsetMatch[1], 10);
+        stepPart = clean.slice(0, offsetMatch.index);
+    }
+    stepPart = stepPart.replace(/@[\d.:]+(?:\[(?:[^\]^]|\^.)*\])?\s*$/, '');
 
     const steps = [];
-    const tokens = stepPart.split('/').filter(Boolean);
+    const tokens = splitStepTokens(stepPart);
     for (const token of tokens) {
         const match = /^(\d+)(?:\[([^\]]+)\])?$/.exec(token);
         if (match) {
@@ -62,17 +132,47 @@ function mergeLocalSteps(common, relative) {
 }
 
 /**
- * DOM 노드와 오프셋을 CFI 로컬 경로 문자열로 인코딩합니다.
+ * Element 경계 (node, childIndex) Range가 들어온 경우 비주입 자식 노드로 정규화합니다.
  * @param {Node} node
  * @param {number} offset
+ * @returns {{ targetNode: Node, targetOffset: number|null }}
+ */
+function normalizeRangeAnchorNode(node, offset) {
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) {
+        return { targetNode: node, targetOffset: offset };
+    }
+
+    if (typeof offset === 'number' && offset >= 0 && node.childNodes && node.childNodes.length > 0) {
+        const clampedIdx = Math.min(offset, node.childNodes.length - 1);
+        const child = node.childNodes[clampedIdx];
+        if (child && !isEngineInjectedNode(child)) {
+            if (child.nodeType === Node.TEXT_NODE) {
+                return { targetNode: child, targetOffset: 0 };
+            }
+            if (child.nodeType === Node.ELEMENT_NODE) {
+                return { targetNode: child, targetOffset: null };
+            }
+        }
+    }
+
+    // EPUB CFI 규격상 Element 스텝에는 문자 오프셋(:n)을 붙이지 않음
+    return { targetNode: node, targetOffset: null };
+}
+
+/**
+ * DOM 노드와 오프셋을 CFI 로컬 경로 문자열로 인코딩합니다.
+ * @param {Node} node
+ * @param {number|null} offset
  * @param {Document} doc
  * @returns {string}
  */
 function encodeNodePath(node, offset, doc) {
     if (!node || !doc || !doc.documentElement) return '/4:0';
+
+    const { targetNode, targetOffset } = normalizeRangeAnchorNode(node, offset);
     const parts = [];
-    let current = node;
-    let effectiveOffset = offset;
+    let current = targetNode;
+    let effectiveOffset = targetOffset;
 
     while (current && current !== doc.documentElement) {
         const parent = current.parentNode;
@@ -89,8 +189,8 @@ function encodeNodePath(node, offset, doc) {
                     precedingTextLen += sib.nodeValue ? sib.nodeValue.length : 0;
                 }
             }
-            if (current === node && typeof offset === 'number' && offset >= 0) {
-                effectiveOffset = precedingTextLen + offset;
+            if (current === targetNode && typeof targetOffset === 'number' && targetOffset >= 0) {
+                effectiveOffset = precedingTextLen + targetOffset;
             }
             parts.unshift(`/${elemCount * 2 + 1}`);
         } else if (current.nodeType === Node.ELEMENT_NODE) {
@@ -105,12 +205,16 @@ function encodeNodePath(node, offset, doc) {
     }
 
     const path = parts.join('') || '/4';
-    return (typeof effectiveOffset === 'number' && effectiveOffset >= 0) ? `${path}:${effectiveOffset}` : path;
+    return (typeof effectiveOffset === 'number' && effectiveOffset >= 0 && targetNode.nodeType === Node.TEXT_NODE)
+        ? `${path}:${effectiveOffset}`
+        : path;
 }
 
 function findFirstTextNode(root) {
     if (!root) return null;
-    if (root.nodeType === Node.TEXT_NODE) return root;
+    if (root.nodeType === Node.TEXT_NODE) {
+        return (root.nodeValue && root.nodeValue.length > 0) ? root : null;
+    }
     for (let c = root.firstChild; c; c = c.nextSibling) {
         if (isEngineInjectedNode(c)) continue;
         const found = findFirstTextNode(c);
@@ -181,6 +285,7 @@ function walkDownSteps(startNode, steps) {
                 }
             }
             current = textCandidate || findFirstTextNode(current) || current;
+            if (current.nodeType === Node.TEXT_NODE) break;
         }
     }
     return current;
@@ -304,7 +409,7 @@ export class CfiCodec {
         const localPart = bangPos >= 0 ? inner.slice(bangPos + 1) : '';
 
         let spineIndex = 0;
-        const pkgTokens = packagePart.split('/').filter(Boolean);
+        const pkgTokens = splitStepTokens(packagePart);
         const itemRefToken = pkgTokens[1] || pkgTokens[0] || '';
         const refMatch = /^(\d+)(?:\[([^\]]+)\])?$/.exec(itemRefToken);
 
@@ -318,8 +423,8 @@ export class CfiCodec {
             }
         }
 
-        if (localPart.includes(',')) {
-            const rawCommaParts = localPart.split(',');
+        const rawCommaParts = splitCfiTopLevelCommas(localPart);
+        if (rawCommaParts.length >= 2) {
             if (rawCommaParts.length >= 3) {
                 const common = parseLocalSteps(rawCommaParts[0] || '');
                 const startRel = parseLocalSteps(rawCommaParts[1] || '');
@@ -391,7 +496,13 @@ export class CfiCodec {
                 const resolvedStart = resolveTextNodeAndOffset(startNode, parsedCfi.start?.offset || 0);
                 range.setStart(resolvedStart.node, resolvedStart.offset);
             } else {
-                range.setStart(startNode, 0);
+                const firstText = findFirstTextNode(startNode);
+                if (firstText) {
+                    const resolvedStart = resolveTextNodeAndOffset(firstText, parsedCfi.start?.offset || 0);
+                    range.setStart(resolvedStart.node, resolvedStart.offset);
+                } else {
+                    range.setStart(startNode, 0);
+                }
             }
 
             if (!collapseToStart && parsedCfi.isRange && parsedCfi.end) {

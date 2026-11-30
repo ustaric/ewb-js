@@ -3,7 +3,7 @@
  * - 🎛️ [모드 선택 내장] slotMode: 'single' | 'triple' 옵션으로 경량 1슬롯과 3챕터 사전 대기 자유 전환
  * - ⚡ [0ms 무중단 전환] 대기 중인 Frame이 READY면 DOM 이동 없이 활성화/비활성화 포인터만 스왑
  * - 🎯 [진입 위치 지정] moveChapter(direction, { initialPosition })로 챕터 점프('start')와 페이지 경계 넘김('end') 구분
- * - 🛡️ [연타·레이스 방어] 마운트 진행 중인 슬롯 도달 시 ready() 대기(_promotingFrame 보호), _preloadToken 분리 및 실패/무효 프레임 즉시 회수
+ * - 🛡️ [연타·레이스 방어] _transitionToken 전환 락 격리, _sessionToken 세대 대조, _promotingFrame 보호, FAILED 프레임 재사용 차단
  * - 🧹 [슬라이딩 GC] 지나간 원거리 슬롯(현재±2 이상)은 유휴 시간에 안전 해제해 메모리 3챕터 이하 유지
  * - 📋 [슬롯/프리로드 추적] setSlotMode, mountChapter, moveChapter, scheduleAdjacentPreload 예약·가동 전 구간 4대 컨텍스트 trace 탑재
  * 파일 경로: web/ewb-js/core/SlotController.js
@@ -48,6 +48,7 @@ export class SlotController {
 
         this._sessionToken = 0;
         this._preloadToken = 0;
+        this._transitionToken = 0;
         this._promotingFrame = null;
         this._preloadTimer = null;
         this._isIdleCallback = false;
@@ -92,6 +93,7 @@ export class SlotController {
     cancelAllPending() {
         if (this._isDestroyed) return;
         this._sessionToken++;
+        this._transitionToken++;
         this._promotingFrame = null;
         this._isTransitioning = false;
         this._cancelPreloadSchedule();
@@ -141,10 +143,17 @@ export class SlotController {
 
         this._cancelPreloadSchedule();
 
-        // 이미 대기 중인 슬롯에 목표 챕터가 일치하면 재사용 (0ms 승격)
-        if (this.currentFrame && this.currentFrame.spineIndex === targetIdx && !this.currentFrame.isDestroyed) {
+        // 이미 대기 중인 슬롯에 목표 챕터가 일치하고 실패 상태가 아니면 재사용 (0ms 승격)
+        if (
+            this.currentFrame &&
+            this.currentFrame.spineIndex === targetIdx &&
+            !this.currentFrame.isDestroyed &&
+            this.currentFrame.state !== FrameState.FAILED
+        ) {
             await this.currentFrame.ready();
-            if (token !== this._sessionToken || this._isDestroyed) return null;
+            if (token !== this._sessionToken || this._isDestroyed || this.currentFrame.isDestroyed || this.currentFrame.state === FrameState.FAILED) {
+                return null;
+            }
             this.currentFrame.activate();
             if (initialPosition === 'end') this.currentFrame.goToEnd();
             else this.currentFrame.goToPage(0, 'instant');
@@ -160,11 +169,21 @@ export class SlotController {
             return this.currentFrame;
         }
 
-        if (this.nextFrame && this.nextFrame.spineIndex === targetIdx && !this.nextFrame.isDestroyed) {
+        if (
+            this.nextFrame &&
+            this.nextFrame.spineIndex === targetIdx &&
+            !this.nextFrame.isDestroyed &&
+            this.nextFrame.state !== FrameState.FAILED
+        ) {
             return this._promoteSlot('next', initialPosition, token);
         }
 
-        if (this.prevFrame && this.prevFrame.spineIndex === targetIdx && !this.prevFrame.isDestroyed) {
+        if (
+            this.prevFrame &&
+            this.prevFrame.spineIndex === targetIdx &&
+            !this.prevFrame.isDestroyed &&
+            this.prevFrame.state !== FrameState.FAILED
+        ) {
             return this._promoteSlot('prev', initialPosition, token);
         }
 
@@ -190,7 +209,7 @@ export class SlotController {
             throw err;
         }
 
-        if (token !== this._sessionToken || this._isDestroyed) {
+        if (token !== this._sessionToken || this._isDestroyed || frame.isDestroyed || frame.state !== FrameState.READY) {
             if (this.currentFrame === frame) {
                 this.currentFrame = null;
             }
@@ -213,6 +232,7 @@ export class SlotController {
 
     /**
      * 챕터 경계 도달 또는 챕터 단위 이동 시 다음 또는 이전 챕터로 전환합니다.
+     * - onBoundaryReached가 { handled: true }로 가로채거나, 대기 중 다른 이동이 세션을 선점하면 null을 반환합니다.
      * @param {'next'|'prev'} direction
      * @param {Object} [options={}]
      * @param {'start'|'end'} [options.initialPosition] - 진입 위치 강제 지정 (생략 시 next='start', prev='end')
@@ -230,6 +250,8 @@ export class SlotController {
         }
 
         this._isTransitioning = true;
+        const myTransitionToken = ++this._transitionToken;
+        const preHookSessionToken = this._sessionToken;
 
         try {
             // 외부 모드(HookBus)가 경계 전환을 가로채고 싶은 경우 양보
@@ -240,11 +262,11 @@ export class SlotController {
                     targetIndex: targetIdx,
                     currentFrame: this.currentFrame
                 });
-                if (this._isDestroyed) {
+                if (this._isDestroyed || preHookSessionToken !== this._sessionToken) {
                     return null;
                 }
                 if (hookResult && hookResult.handled) {
-                    return this.currentFrame;
+                    return null;
                 }
                 if (!this.currentFrame || this.currentFrame.spineIndex !== currentIdx) {
                     return null;
@@ -260,7 +282,12 @@ export class SlotController {
                 ? options.initialPosition
                 : defaultPos;
 
-            if (candidate && candidate.spineIndex === targetIdx && !candidate.isDestroyed) {
+            if (
+                candidate &&
+                candidate.spineIndex === targetIdx &&
+                !candidate.isDestroyed &&
+                candidate.state !== FrameState.FAILED
+            ) {
                 this.logger?.trace?.({
                     scope: 'SlotController',
                     action: 'moveChapter',
@@ -285,7 +312,9 @@ export class SlotController {
             // single 모드 또는 아직 준비되지 않은 챕터 진입
             return await this.mountChapter(targetIdx, targetPos);
         } finally {
-            this._isTransitioning = false;
+            if (this._transitionToken === myTransitionToken) {
+                this._isTransitioning = false;
+            }
         }
     }
 
@@ -295,7 +324,7 @@ export class SlotController {
      */
     async _promoteSlot(role, initialPosition, token) {
         const candidate = role === 'next' ? this.nextFrame : this.prevFrame;
-        if (!candidate || candidate.isDestroyed) return null;
+        if (!candidate || candidate.isDestroyed || candidate.state === FrameState.FAILED) return null;
 
         // 아직 마운트/렌더링 중이면 ready() 완료까지 대기 (빈 화면 및 runPreload 조기 파기 방지)
         if (candidate.state !== FrameState.READY) {
@@ -308,7 +337,12 @@ export class SlotController {
                 }
             }
         }
-        if (token !== this._sessionToken || this._isDestroyed || candidate.isDestroyed) {
+        if (
+            token !== this._sessionToken ||
+            this._isDestroyed ||
+            candidate.isDestroyed ||
+            candidate.state !== FrameState.READY
+        ) {
             return null;
         }
 
@@ -617,7 +651,9 @@ export class SlotController {
         if (this._isDestroyed) return;
         this._isDestroyed = true;
         this._sessionToken++;
+        this._transitionToken++;
         this._promotingFrame = null;
+        this._isTransitioning = false;
         this.logger?.trace?.({
             scope: 'SlotController',
             action: 'destroy',

@@ -1,7 +1,7 @@
 /**
  * 📖 EWB 엔진 표준 EPUB 2.0 / 3.0 패키지 파서 (EpubParser)
  * - 🔍 [전체 규격 지원] container.xml ➔ OPF(Metadata/Manifest/Spine/Guide) ➔ EPUB3 Nav & EPUB2 NCX 파싱
- * - 🛡️ [비표준 내구성] localName 기반 XML 탐색, <parsererror> 시 text/html 자동 폴백, Font Obfuscation 구별
+ * - 🛡️ [비표준 내구성] localName 기반 XML 탐색, <parsererror> 시 text/html 자동 폴백(xmlns 정리 포함), Font Obfuscation 구별
  * - ⚡ [공유 도서 모델] 여러 ChapterFrame/슬롯이 동일 파싱 결과(EpubBook)를 중복 압축 해제 없이 공유 가능
  * 파일 경로: web/ewb-js/parser/EpubParser.js
  * @module ewb-js/parser/EpubParser
@@ -14,6 +14,7 @@ const FONT_OBFUSCATION_URIS = [
     'http://www.idpf.org/2008/embedding',
     'http://ns.adobe.com/pdf/enc#RC'
 ];
+const EPUB_OPS_NS = 'http://www.idpf.org/2007/ops';
 
 /**
  * localName 기준으로 요소 내 모든 자손 엘리먼트를 안전하게 찾습니다. (XML 접두사 무관)
@@ -376,12 +377,15 @@ export class EpubParser {
                 const navDoc = parseXmlOrHtml(navText, 'application/xhtml+xml');
                 const navEls = findByLocalName(navDoc, 'nav');
                 for (const navEl of navEls) {
-                    const epubType = (navEl.getAttribute('epub:type') || navEl.getAttribute('type') || '').toLowerCase();
+                    const nsType = typeof navEl.getAttributeNS === 'function'
+                        ? (navEl.getAttributeNS(EPUB_OPS_NS, 'type') || '')
+                        : '';
+                    const epubType = (navEl.getAttribute('epub:type') || nsType || navEl.getAttribute('type') || navEl.getAttribute('role') || '').toLowerCase();
                     if (epubType.includes('toc') || (!epubType && toc.length === 0)) {
-                        const ol = findDirectChildrenByLocalName(navEl, 'ol')[0];
+                        const ol = findDirectChildrenByLocalName(navEl, 'ol')[0] || findByLocalName(navEl, 'ol')[0];
                         if (ol) toc = this._parseNavList(ol, navItem.href);
                     } else if (epubType.includes('landmarks')) {
-                        const ol = findDirectChildrenByLocalName(navEl, 'ol')[0];
+                        const ol = findDirectChildrenByLocalName(navEl, 'ol')[0] || findByLocalName(navEl, 'ol')[0];
                         if (ol) landmarks = this._parseNavList(ol, navItem.href);
                     }
                 }
@@ -475,8 +479,11 @@ export class EpubParser {
         const points = findDirectChildrenByLocalName(parentEl, 'navPoint');
 
         for (const pt of points) {
-            const labelEl = findByLocalName(pt, 'text')[0];
-            const contentEl = findDirectChildrenByLocalName(pt, 'content')[0] || findByLocalName(pt, 'content')[0];
+            const navLabelEl = findDirectChildrenByLocalName(pt, 'navLabel')[0];
+            const labelEl = navLabelEl
+                ? (findByLocalName(navLabelEl, 'text')[0] || navLabelEl)
+                : findDirectChildrenByLocalName(pt, 'text')[0];
+            const contentEl = findDirectChildrenByLocalName(pt, 'content')[0];
             const label = labelEl?.textContent?.replace(/\s+/g, ' ').trim() || '';
             const rawSrc = contentEl?.getAttribute('src') || '';
             const href = rawSrc ? this._resolveHrefKeepingHash(ncxHref, rawSrc) : '';
@@ -593,6 +600,7 @@ export class EpubParser {
 
         /**
          * 내부 리소스(이미지, 스타일시트 등)가 Blob URL로 치환된 HTML/XHTML 문자열을 반환합니다.
+         * - text/html 폴백 시 html[xmlns] 선언을 정리해 후속 XML 파싱 오류를 방지합니다.
          * @returns {Promise<string>}
          */
         const loadResolvedHtml = async () => {
@@ -619,6 +627,10 @@ export class EpubParser {
                 return hasXhtmlMarker
                     ? serialized
                     : `<?xml version="1.0" encoding="utf-8"?>\n${serialized}`;
+            }
+
+            if (doc.documentElement.getAttribute('xmlns') === 'http://www.w3.org/1999/xhtml') {
+                doc.documentElement.removeAttribute('xmlns');
             }
 
             return `<!DOCTYPE html>\n${doc.documentElement.outerHTML}`;

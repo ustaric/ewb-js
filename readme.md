@@ -8,16 +8,16 @@
 
 ## 주요 특징
 
-- **독립 iframe 격리 렌더링 (`ChapterFrame`)**: 각 챕터(Spine)를 독립 iframe으로 마운트해 챕터 간 CSS 오염을 막고 표준 EPUB CFI 무결성을 유지합니다.
-- **단일 / 트리플 슬롯 전환 & 경합 방어 (`SlotController`)**: `slotMode: 'triple'`(현재 ± 1 챕터 유휴 사전 조판으로 0ms 전환)과 경량 `'single'` 모드를 생성자나 런타임에서 자유롭게 전환할 수 있으며, 프리로드 실패 프레임 즉시 회수·승격 중 프레임 보호·마운트 중 대기 슬롯 설정 동기화를 내장합니다.
+- **독립 iframe 격리 렌더링 (`ChapterFrame`)**: 각 챕터(Spine)를 독립 iframe으로 마운트해 챕터 간 CSS 오염을 막고 표준 EPUB CFI 무결성을 유지합니다. 프롤로그/루트 `<html>` 태그 기반 XHTML 판별과 `parsererror` 감지 시 `text/html` 1회 자가 폴백, `abort` 시 대기 중 로드의 즉시 해제, 백그라운드 탭 `requestAnimationFrame` 타임아웃 상한 및 지연 이미지 `Spacer` 재동기화를 내장합니다.
+- **단일 / 트리플 슬롯 전환 & 경합 방어 (`SlotController`)**: `slotMode: 'triple'`(현재 ± 1 챕터 유휴 사전 조판으로 0ms 전환)과 경량 `'single'` 모드를 생성자나 런타임에서 자유롭게 전환할 수 있으며, 프리로드 실패 프레임 즉시 회수·`FAILED` 프레임 재사용 차단·승격 중 프레임 보호·`_transitionToken` 기반 동시 전환 락 방어·마운트 중 대기 슬롯 설정 동기화를 내장합니다.
 - **짝수 베이스라인 조판 & 한 줄 스냅 (`ViewportSnap`, `PaginatorLayout`)**:
-  - `paginated` 모드: 1단/2단(`auto`, `single`, `double`) CSS Multi-column 조판 및 2단 마지막 페이지 홀수 컬럼 여백 보정
-  - `scrolled` 모드: 가용 높이 기반 정수 줄 높이 스냅, 상단 소형 빈 줄 스킵(`skipLeadingBlankLines`), 하단 걸침 줄 `clip-path` 마스킹, 텍스트 및 비텍스트 말미 요소(`hr`, `audio[controls]`, `iframe`, `object`, `embed`) 실측 기반 정수배 End Spacer 마감, 네이티브 스크롤 140ms 정착 동기화(`onNativeScrollEnd`)
-- **스타일·테마 3계층 분리**: 코어 레이아웃(`#ewb-core-layout-style`), 사용자 타이포그래피(`#ewb-user-style`), 색상 테마(`#ewb-theme-style`)가 분리되어 `setTheme()` 호출 시 재조판 없이 0ms 색상 전환이 가능합니다.
-- **입력 출처(`source`) 전파 계약**: 이동·스크롤·재조판 API가 선택적 `source` 식별자(`'keyboard'`, `'mouseWheel'`, `'touchTap'`, `'touchScroll'`, `'nativeTouch'`, `'gamepad'`, `'autoScroll'`, `'tts'` 등)를 수용해 엔진 추적 로그와 `relocate` / `onRelocate` payload에 `trigger` + `source`를 일관 전달합니다.
+  - `paginated` 모드: 1단/2단(`auto`, `single`, `double`) CSS Multi-column 조판(2단 물리 최소폭 `240 + gap` 미달 시 1단 자동 일치), 2단 마지막 페이지 홀수 컬럼 여백 보정 및 미세 가로 오버플로우 허용·DOM 최대 스크롤 한계(`domMaxScroll`) 기반 `atEnd` 데드락 방지
+  - `scrolled` 모드: 가용 높이 기반 정수 줄 높이 스냅, 상단 소형 빈 줄 스킵(`skipLeadingBlankLines`), 하단 걸침 줄 `clip-path` 마스킹, 텍스트 및 비텍스트 말미 요소(`hr`, `audio[controls]`, `iframe`, `object`, `embed`) 실측 기반 정수배 End Spacer 마감, 네이티브 스크롤 140ms 정착 동기화(`onNativeScrollEnd`), UTF-16 서로게이트 경계 보호 및 `display: contents` 래퍼 라인 수집 지원
+- **스타일·테마 3계층 분리**: 코어 레이아웃(`#ewb-core-layout-style`), 사용자 타이포그래피(`#ewb-user-style`), 색상 테마(`#ewb-theme-style`)가 분리되어 `setTheme()` 호출 시 재조판 없이 0ms 색상 전환이 가능합니다. `getThemeCss()`는 테이블·코드·루비 등 폭넓은 인라인 요소 색상 상속과 블록 배경 투명화를 제공하며 `.tts-reading-highlight` 및 `.ewb-recovery-placeholder` 배경은 보호합니다.
+- **입력 출처(`source`) 전파 계약**: 이동·스크롤·재조판 API가 선택적 `source` 식별자(`'keyboard'`, `'mouseWheel'`, `'touchTap'`, `'touchScroll'`, `'nativeTouch'`, `'gamepad'`, `'autoScroll'`, `'tts'` 등)를 수용해 엔진 추적 로그와 `relocate` / `onRelocate` payload에 `trigger` + `source`를 일관 전달합니다. `scrollByPixels()`는 고빈도 연속 스크롤 부하를 줄이기 위한 선택적 `silentRelocate` 옵션도 지원합니다.
 - **Mod/Plugin 확장 아키텍처 (`HookBus`, `EngineContext`)**: 12개 라이프사이클 훅(`priority` 정렬 및 인터셉트 지원), `registerApi()` / `getApi()` 공용 API 레지스트리 및 순수 기준 비교 계측(`getLayoutSnapshot()`, `measurePureBaseline()`)을 제공합니다.
-- **EPUB 2.0 / 3.0 표준 파싱, 리소스 보안 정책 & 자동 GC (`ZipReader`, `EpubParser`, `ResourceResolver`)**: `fflate` 기반 ZIP 해제, `container.xml` → `OPF` → `Nav`/`NCX` 파싱, DRM 및 손상 `encryption.xml` 구분(`DRM_PROTECTED` / `MALFORMED_ENCRYPTION_XML`), CSS `@import`/`url()`·`srcset`·SVG 참조의 재귀 Blob 치환, 위험 스킴(`javascript:`, `vbscript:`, 위험 `data:`) 상시 차단, 선택적 외부 URL 차단(`blockExternalUrls`)·누락 리소스 안전 정리(`handleMissingResources`)·미해결 알림(`onUnresolvedResource`, `<style>`/`[style]` 통계 포함) 및 `destroy()` 시 일괄 `URL.revokeObjectURL()` 정리를 수행합니다.
-- **표준 EPUB CFI 코덱 (`CfiCodec`)**: 단일 점 CFI, 2분할/3분할 범위 CFI 인코딩·디코딩, `[id]` 힌트 기반 DOM Range 복원, 엔진/조판 주입 노드 제외 및 연속 형제 텍스트 노드 누적 오프셋 보정, 시작점 비교 헬퍼(`compareCfiStart`, `isSameCfiStart`)를 지원합니다.
+- **EPUB 2.0 / 3.0 표준 파싱, 리소스 보안 정책 & 자동 GC (`ZipReader`, `EpubParser`, `ResourceResolver`)**: `fflate` 기반 ZIP 해제, `container.xml` → `OPF` → `Nav`/`NCX` 파싱(EPUB 3 네임스페이스·중첩 `<ol>` 및 NCX 부모 `<navLabel>` 우선 탐색 포함), HTML5 폴백 시 `html[xmlns]` 정리, DRM 및 손상 `encryption.xml` 구분(`DRM_PROTECTED` / `MALFORMED_ENCRYPTION_XML`), CSS `@import`/`url()`·`srcset`·SVG 참조의 재귀 Blob 치환, 위험 스킴(`javascript:`, `vbscript:`, 위험 `data:`) 상시 차단, 선택적 외부 URL 차단(`blockExternalUrls`)·누락 리소스 안전 정리(`handleMissingResources`)·미해결 알림(`onUnresolvedResource`, `<style>`/`[style]` 통계 포함), 비-Blob 검색용 원시 HTML 로드(`loadChapterRawHtml()`) 및 `destroy()` 시 일괄 `URL.revokeObjectURL()` 정리를 수행합니다.
+- **표준 EPUB CFI 코덱 (`CfiCodec`)**: 단일 점 CFI, 2분할/3분할 범위 CFI 인코딩·디코딩(대괄호·`^` 이스케이프 및 `:offset[;s=b]`·`@x:y` 어서션 호환), `[id]` 힌트 기반 DOM Range 복원, `ELEMENT_NODE` 경계 정규화, 엔진/조판 주입 노드 제외 및 연속 형제 텍스트 노드 누적 오프셋 보정, 시작점 비교 헬퍼(`compareCfiStart`, `isSameCfiStart`)를 지원합니다.
 - **Foliate 호환 브릿지 (`FoliateCompatView`)**: 기존 `foliate-view` 호출 코드에서 점진적으로 전환할 수 있도록 `flow`/`max-column-count`/`margin`/`max-inline-size` 속성 및 `disconnectedCallback()` 자동 정리까지 지원하는 `<ewb-compat-view>` Web Component 어댑터를 기본 내장합니다.
 
 ---
@@ -164,7 +164,7 @@
 
 ### 권장 사용 패턴
 
-- **글자 크기 및 줄간격 변경**: `engine.setLayoutOptions({ fontSize: 18, lineHeight: 1.6 })`를 사용하세요. `userCss` 안에 `body { font-size: ... !important; line-height: ... !important; }`를 넣으면 `#ewb-user-style`이 뒤쪽에 있어 `setLayoutOptions()` 변경을 덮어씁니다.
+- **글자 크기 및 줄간격 변경**: `engine.setLayoutOptions({ fontSize: 18, lineHeight: 1.6 })`를 사용하세요. `userCss` 안에 `body { font-size: ... !important; line-height: ... !important; }`를 넣으면 `#ewb-user-style`이 뒤쪽에 있어 `setLayoutOptions()` 변경을 덮어씁니다. (레이아웃 옵션과 `userCss`를 동시에 갱신할 때는 `engine.setLayoutOptions({ ..., userCss })`로 1회 `relayout()`에 통합할 수 있습니다.)
 - **테마 변경**: `setUserCss()`를 다시 호출하지 말고 `engine.setTheme(...)`를 사용하세요. 폰트·문단 설정은 유지한 채 본문과 여백 배경색만 0ms로 즉시 전환됩니다.
 
 ---
@@ -190,6 +190,7 @@
     engine.goToPage(0, 'instant');
     engine.goToEnd();
     engine.scrollByPixels(120, 'instant', { source: 'mouseWheel' });
+    engine.scrollByPixels(2, { behavior: 'instant', source: 'autoScroll', silentRelocate: true });
     engine.scrollByLines(3, 'smooth', { source: 'keyboard' });
 
 ### 레이아웃 · 여백 · 스타일 동적 변경
@@ -213,10 +214,13 @@
 
 ### 본문 검색 · 위치 조회 · 자원 정리
 
-    // 전체 도서 비동기 검색
+    // 전체 도서 비동기 검색 (비-Blob 원시 HTML 기반 · 챕터 내 다중 매칭 지원)
     for await (const hit of engine.search('검색어')) {
         console.log(hit.spineIndex, hit.cfi, hit.excerpt);
     }
+
+    // 검색 등 리소스 치환이 불필요한 경우 원시 HTML 직접 로드
+    const rawHtml = await engine.loadChapterRawHtml(0);
 
     // 현재 위치, 뷰포트 메트릭스, 잘림 실측치 조회
     const loc = engine.getCurrentLocation();
@@ -263,8 +267,8 @@
 - `onTransformHtml` (비동기 순차 변환): `(html, { spineIndex, href, frame }) => string` — HTML 마운트 전 정제 파이프라인
 - `onFrameMount` (비동기 브로드캐스트): `{ spineIndex, href, doc, frame }` — iframe DOM 획득 직후, 1차 조판 전
 - `onFrameReady` (비동기 브로드캐스트): `{ spineIndex, href, doc, frame, pagination }` — 웹폰트·이미지·Spacer 완료 후
-- `onBoundaryReached` (비동기 인터셉트): `{ direction, currentIndex, targetIndex, currentFrame }` — `{ handled: true }` 반환 시 기본 챕터 전환 중단
-- `onLinkClick` (동기 인터셉트): `{ spineIndex, chapterHref, href, anchor, isExternal, event, doc, frame }` — 코어 기본 핸들러는 `priority: 999`
+- `onBoundaryReached` (비동기 인터셉트): `{ direction, currentIndex, targetIndex, currentFrame }` — `{ handled: true }` 반환 시 기본 챕터 전환 중단(전환 메서드 `null` 반환으로 거짓 전환 이벤트 차단)
+- `onLinkClick` (동기 인터셉트): `{ spineIndex, chapterHref, href, anchor, isExternal, event, doc, frame }` — `<a href>` 및 `<area href>` 대상, 프로토콜 상대(`//`)·`sms:`·`ftp:` 포함, 코어 기본 핸들러는 `priority: 999`
 - `onNativeScrollEnd` (동기 브로드캐스트): `{ spineIndex, frame }` — `scrolled` 모드 네이티브 스크롤 정착(140ms) 후 1회 발행 (코어 기본 핸들러 `priority: 999`가 `trigger: 'nativeScroll'`, `source: 'nativeTouch'`로 `relocate` 발행)
 - `onRelocate` (동기 브로드캐스트): `{ ...location, trigger, source }` — 이동·스크롤 정착·재조판마다 실행
 - `onRelayout` (동기 브로드캐스트): `{ spineIndex, metrics, layoutOptions }` — `relayout()` 직후 실행

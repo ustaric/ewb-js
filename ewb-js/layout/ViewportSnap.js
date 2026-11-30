@@ -4,7 +4,7 @@
  * - 🔬 [실제 렌더링 라인 수집] TreeWalker + Range.getClientRects()로 화면 내 모든 줄 및 경계 걸침 계측
  * - 📰 [2단 컬럼 우선 정렬] 다단(2col) 모드에서 왼쪽 컬럼 전체 후 오른쪽 컬럼 순서로 정렬해 firstLine 역전 차단
  * - 🎯 [노드/오프셋 동시 반환] 첫 줄·마지막 줄의 (node, startOffset, endOffset)을 함께 반환해 CFI/TTS 1회 패스 연동
- * - 🛡️ [1단 안전 Gap 유지] 1단 모드에서도 columnGap 완충 구간을 두어 인접 페이지 0.5px 잔상 침범 차단
+ * - 🛡️ [물리 2단 가드 & 서로게이트 보호] 2단 최소폭 미달 시 1단 일치 보정 및 UTF-16 서로게이트 페어 절단 방어
  * - 🌐 [독립 순수 모듈] 외부 앱 상태나 라이브러리 의존성 없이 순수 DOM/Math 표준으로만 동작
  * 파일 경로: web/ewb-js/layout/ViewportSnap.js
  * @module ewb-js/layout/ViewportSnap
@@ -104,8 +104,15 @@ export function calculateLayoutMetrics({
         Math.floor((safeW - paddingLeft - paddingRight) / 2) * 2
     );
 
+    const effectiveGap = isPaginated
+        ? Math.max(20, Math.floor(Number(columnGap || 40) / 2) * 2)
+        : 0;
+
+    // CSS multi-column에서 최소 컬럼 폭(120px) 2개가 gap과 함께 들어갈 수 없으면 브라우저가 1단으로 강등하므로 사전에 일치시킴
+    const minTwoColumnContentWidth = 240 + effectiveGap;
+
     let columnCount = 1;
-    if (isPaginated && !isPortrait) {
+    if (isPaginated && !isPortrait && contentWidth >= minTwoColumnContentWidth) {
         if (pageSpread === 'single') {
             columnCount = 1;
         } else if (pageSpread === 'double') {
@@ -114,10 +121,6 @@ export function calculateLayoutMetrics({
             columnCount = !isNarrowMobile ? 2 : 1;
         }
     }
-
-    const effectiveGap = isPaginated
-        ? Math.max(20, Math.floor(Number(columnGap || 40) / 2) * 2)
-        : 0;
 
     const columnWidth = columnCount === 2
         ? Math.max(120, Math.floor((contentWidth - effectiveGap) / 2))
@@ -142,6 +145,35 @@ export function calculateLayoutMetrics({
         isPortrait,
         isNarrowMobile
     };
+}
+
+/**
+ * UTF-16 서로게이트 페어 경계(이모지/확장 한자)가 절단되지 않도록 문자 오프셋을 보정합니다.
+ * @param {string} raw
+ * @param {number} startOffset
+ * @param {number} endOffset
+ * @returns {{ startOffset: number, endOffset: number }}
+ */
+function alignSurrogateBoundary(raw, startOffset, endOffset) {
+    const len = raw.length;
+    let safeStart = Math.max(0, Math.min(len, startOffset));
+    let safeEnd = Math.max(safeStart, Math.min(len, endOffset));
+
+    if (safeStart > 0 && safeStart < len) {
+        const prev = raw.charCodeAt(safeStart - 1);
+        const curr = raw.charCodeAt(safeStart);
+        if (prev >= 0xD800 && prev <= 0xDBFF && curr >= 0xDC00 && curr <= 0xDFFF) {
+            safeStart--;
+        }
+    }
+    if (safeEnd > safeStart && safeEnd < len) {
+        const prev = raw.charCodeAt(safeEnd - 1);
+        const curr = raw.charCodeAt(safeEnd);
+        if (prev >= 0xD800 && prev <= 0xDBFF && curr >= 0xDC00 && curr <= 0xDFFF) {
+            safeEnd++;
+        }
+    }
+    return { startOffset: safeStart, endOffset: safeEnd };
 }
 
 /**
@@ -195,8 +227,9 @@ function resolveLineSliceOffsets(doc, textNode, targetRectIndex, totalRects) {
             endOffset = Math.max(startOffset, lo - 1);
         }
 
-        const text = raw.slice(startOffset, endOffset).trim() || raw.trim();
-        return { startOffset, endOffset, text: text.slice(0, 80) };
+        const aligned = alignSurrogateBoundary(raw, startOffset, endOffset);
+        const text = raw.slice(aligned.startOffset, aligned.endOffset).trim() || raw.trim();
+        return { startOffset: aligned.startOffset, endOffset: aligned.endOffset, text: text.slice(0, 80) };
     } catch (e) {
         return { startOffset: 0, endOffset: len, text: raw.trim().slice(0, 80) };
     } finally {
@@ -276,11 +309,14 @@ export function collectVisibleTextLines(doc, options = {}) {
         const parentEl = textNode.parentElement;
         if (parentEl) {
             const pRect = parentEl.getBoundingClientRect();
-            if (pRect.bottom < viewTop - 60 || pRect.top > viewBottom + 60) {
-                continue;
-            }
-            if (pRect.right < viewLeft - 60 || pRect.left > viewRight + 60) {
-                continue;
+            // display: contents 등 박스 크기가 0×0인 래퍼 요소는 조기 스킵하지 않고 Text Range 기준으로 판정
+            if (pRect.width > 0 || pRect.height > 0) {
+                if (pRect.bottom < viewTop - 60 || pRect.top > viewBottom + 60) {
+                    continue;
+                }
+                if (pRect.right < viewLeft - 60 || pRect.left > viewRight + 60) {
+                    continue;
+                }
             }
         }
 

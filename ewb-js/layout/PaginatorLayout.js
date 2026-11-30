@@ -2,7 +2,7 @@
  * 📐 HTML5 표준 다단(CSS Multi-column) & 세로 페이지 스냅 조판 레이아웃 엔진 (PaginatorLayout)
  * - 📖 [가로/세로 통합] paginated(가로 다단) 및 scrolled(세로 페이지/부드러운 스크롤) 단일 코어 지원
  * - 📏 [정수배 Spacer 마감] 세로 끝 여백 실측 보정(실제 본문 끝 좌표 검증 포함) 및 2단 홀수 컬럼 끝 여백 보정으로 마지막 빈 페이지 차단
- * - 🛡️ [미열람 본문 가드] scrolled 모드 챕터 끝 직전 페이지에서 이미지/여백 오차로 인한 빈 마지막 페이지 진입 차단 (_hasUnreadContentBelow)
+ * - 🛡️ [미열람 본문·데드락 가드] scrolled 미열람 본문 검사 및 paginated 실제 DOM 최대 스크롤 한계(domMaxScroll) 기반 atEnd 보정
  * - ✂️ [상단 잘림 & 빈 줄 스냅] scrolled 모드 이동/끝점 진입 시 상단 걸침 줄 및 소형 빈 줄을 첫 텍스트 줄에 정렬
  * - 📱 [네이티브 스크롤 격리] scrolled 모드에서 overscroll-behavior: contain으로 새로고침/외부 체이닝 차단
  * - 🎯 [Range/앵커 즉시 점프] CFI Range 및 #id 앵커의 실측 좌표를 기반으로 목표 페이지/스크롤 위치 즉시 이동
@@ -20,6 +20,20 @@ import {
 const CORE_STYLE_ID = 'ewb-core-layout-style';
 const END_SPACER_ATTR = 'data-ewb-end-spacer';
 const IMG_LEAD_SPACER_ATTR = 'data-ewb-img-lead-spacer';
+
+/**
+ * paginated 모드에서 미세 가로 오버플로우(테두리/서브픽셀)로 인한 가짜 페이지 생성을 막기 위해
+ * columnGap 비례 허용 오차(4~24px)를 반영한 총 페이지 수를 계산합니다.
+ * @param {number} scrollW
+ * @param {number} stepSize
+ * @param {number} gap
+ * @returns {number}
+ */
+function computePaginatedTotalPages(scrollW, stepSize, gap) {
+    const safeGap = Math.max(0, Number(gap) || 0);
+    const microTolerance = Math.min(24, Math.max(4, Math.floor(safeGap * 0.6)));
+    return Math.max(1, Math.ceil((scrollW + safeGap - microTolerance) / Math.max(100, stepSize)));
+}
 
 /**
  * 단일 챕터 Document의 조판·페이지네이션·스크롤을 제어하는 클래스
@@ -372,7 +386,7 @@ export class PaginatorLayout {
                 const gap = this.metrics.columnGap || 0;
                 const stepSize = Math.max(100, this.metrics.contentWidth + gap);
                 const rawScrollW = Math.max(this.metrics.contentWidth, scroller.scrollWidth);
-                const rawTotalPages = Math.max(1, Math.ceil((rawScrollW + gap - 4) / stepSize));
+                const rawTotalPages = computePaginatedTotalPages(rawScrollW, stepSize, gap);
                 const expectedFullW = rawTotalPages * stepSize - gap;
                 const deficit = expectedFullW - rawScrollW;
 
@@ -384,7 +398,7 @@ export class PaginatorLayout {
                     body.appendChild(colSpacer);
 
                     const afterScrollW = Math.max(this.metrics.contentWidth, scroller.scrollWidth);
-                    const afterTotalPages = Math.max(1, Math.ceil((afterScrollW + gap - 4) / stepSize));
+                    const afterTotalPages = computePaginatedTotalPages(afterScrollW, stepSize, gap);
                     if (afterTotalPages > rawTotalPages) {
                         colSpacer.remove();
                         this.logger?.trace?.({
@@ -564,6 +578,7 @@ export class PaginatorLayout {
 
     /**
      * 현재 챕터의 총 페이지, 현재 페이지(0-based), 경계 여부를 반환합니다.
+     * - paginated 모드에서는 실제 DOM 최대 스크롤 가능 거리(domMaxScroll)를 함께 반영해 가로 오버플로우 데드락을 방지합니다.
      * @returns {{
      *   currentPage: number,
      *   totalPages: number,
@@ -590,12 +605,21 @@ export class PaginatorLayout {
 
         if (this.flow === 'paginated') {
             const gap = this.metrics.columnGap || 0;
-            const stepSize = Math.max(100, this.metrics.contentWidth + gap);
-            const scrollW = Math.max(this.metrics.contentWidth, scroller.scrollWidth);
-            const totalPages = Math.max(1, Math.ceil((scrollW + gap - 4) / stepSize));
+            const contentW = Math.max(100, this.metrics.contentWidth || scroller.clientWidth || 100);
+            const stepSize = Math.max(100, contentW + gap);
+            const rawScrollW = Math.max(contentW, scroller.scrollWidth || contentW);
+            const clientW = Math.max(contentW, scroller.clientWidth || contentW);
+            const domMaxScroll = Math.max(0, rawScrollW - clientW);
+
+            const totalPages = computePaginatedTotalPages(rawScrollW, stepSize, gap);
+            const theoreticalMax = Math.max(0, (totalPages - 1) * stepSize);
+            const maxScrollPos = domMaxScroll < theoreticalMax ? domMaxScroll : theoreticalMax;
+
             const scrollPos = Math.max(0, scroller.scrollLeft || 0);
-            const currentPage = Math.min(totalPages - 1, Math.max(0, Math.round(scrollPos / stepSize)));
-            const maxScrollPos = Math.max(0, (totalPages - 1) * stepSize);
+            const reachedEnd = totalPages <= 1 || scrollPos >= maxScrollPos - 2;
+            const currentPage = reachedEnd
+                ? totalPages - 1
+                : Math.min(totalPages - 1, Math.max(0, Math.round(scrollPos / stepSize)));
 
             return {
                 currentPage,
@@ -603,8 +627,8 @@ export class PaginatorLayout {
                 stepSize,
                 scrollPos,
                 maxScrollPos,
-                atStart: currentPage <= 0 || scrollPos <= 1,
-                atEnd: currentPage >= totalPages - 1 || scrollPos >= maxScrollPos - 2
+                atStart: currentPage <= 0 && scrollPos <= 1,
+                atEnd: currentPage >= totalPages - 1 || reachedEnd
             };
         }
 
@@ -647,7 +671,10 @@ export class PaginatorLayout {
         if (!scroller) return { moved: false, currentPage: 0, totalPages: 1 };
 
         const clampedPage = Math.min(stats.totalPages - 1, Math.max(0, Math.floor(Number(pageIndex) || 0)));
-        const targetPos = clampedPage * stats.stepSize;
+        const rawTargetPos = clampedPage * stats.stepSize;
+        const targetPos = this.flow === 'paginated'
+            ? Math.min(stats.maxScrollPos, rawTargetPos)
+            : rawTargetPos;
         const scrollBehavior = behavior === 'smooth' ? 'smooth' : 'instant';
 
         if (this.flow === 'paginated') {

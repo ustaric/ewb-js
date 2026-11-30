@@ -2,12 +2,13 @@
  * 🖼️ 단일 챕터 독립 iframe 생명주기 및 사전 조판 완결 단위 (ChapterFrame)
  * - 🏛️ [상태 머신] IDLE ➔ MOUNTING ➔ RENDERING ➔ READY ➔ DESTROYED
  * - ⚡ [사전 완결 대기] HTML 주입, 훅, 스타일, 웹폰트, 이미지, Spacer까지 100% 끝난 readyPromise 제공
+ * - 🛡️ [XHTML 자가 폴백 & Abort 해제] 엄격 XML 오류 시 text/html 1회 폴백, 파괴 시 _loadIframeUrl 즉시 해제, 백그라운드 rAF 타임아웃 보장
  * - 🎨 [테마 계층 분리] 코어 조판(#ewb-core-layout-style) / 사용자 스타일(#ewb-user-style) / 테마(#ewb-theme-style) 독립 주입
  * - 📱 [네이티브 스크롤 중계] scrolled 모드 시 iframe 네이티브 스크롤 허용 및 정착(140ms) 후 1회 onNativeScrollEnd 발행
  * - 🔬 [순수 조판 추적] 1차(폰트·정착 전) ➔ 최종 조판·relayout 스냅샷 비교 및 활성/프리로드 그룹 분리 출력
  * - 📐 [스냅샷 관측 API] getLayoutSnapshot()으로 ewb 로거 OFF 상태에서도 현재 조판 스냅샷 읽기 전용 제공
  * - 🔬 [잘림·문단 계측 & 하단 마스킹] getClippingMetrics() 및 scrolled 모드 하단 걸침 줄 clip-path 보정 제공
- * - 🔗 [내부 앵커 중계] 문서 내 <a href> 클릭 시 onLinkClick 훅 발행으로 커스텀/기본 내비게이션 연동
+ * - 🔗 [내부 앵커 중계] 문서 내 <a href>/<area href> 클릭 시 onLinkClick 훅 발행으로 커스텀/기본 내비게이션 연동
  * - 🛡️ [CFI 무결성 보존] 각 챕터가 독립 iframe Document를 유지해 DOM 트리가 합쳐지지 않음
  * - 🧹 [100% 자원 회수] destroy() 시 onFrameDestroy 알림 후 Blob URL, AbortController, PaginatorLayout, iframe 일괄 정리
  * 파일 경로: web/ewb-js/core/ChapterFrame.js
@@ -50,15 +51,49 @@ function waitTimeout(ms) {
 }
 
 /**
- * 2회 requestAnimationFrame 페인트 안정화 대기
+ * 2회 requestAnimationFrame 페인트 안정화 대기 (백그라운드 탭 rAF 스로틀링 대비 상한 타임아웃 포함)
  * @param {Window} [win=window]
+ * @param {number} [timeoutMs=120]
  * @returns {Promise<void>}
  */
-function waitTwoFrames(win = window) {
+function waitTwoFrames(win = window, timeoutMs = 120) {
     const raf = (win && typeof win.requestAnimationFrame === 'function')
         ? win.requestAnimationFrame.bind(win)
         : window.requestAnimationFrame.bind(window);
-    return new Promise((resolve) => raf(() => raf(() => resolve())));
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timerId);
+            resolve();
+        };
+        const timerId = setTimeout(finish, timeoutMs);
+        try {
+            raf(() => raf(finish));
+        } catch (e) {
+            finish();
+        }
+    });
+}
+
+/**
+ * HTML/XHTML 문자열의 선두 프롤로그와 루트 <html> 태그만 검사해 XHTML 여부를 판별합니다.
+ * - 본문 텍스트에 포함된 'http://www.w3.org/1999/xhtml' 문자열로 인한 오판을 방지합니다.
+ * @param {string} [rawHtml='']
+ * @returns {boolean}
+ */
+function detectXhtmlDocument(rawHtml = '') {
+    const trimmed = String(rawHtml || '').trimStart();
+    if (/^(?:<\?xml\b|<!DOCTYPE\s+html[^>]*XHTML)/i.test(trimmed)) {
+        return true;
+    }
+    const withoutPrologue = trimmed.replace(/^(?:<\?xml[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<!--[\s\S]*?-->|\s)+/gi, '');
+    const htmlTagMatch = /^<html\b([^>]*)>/i.exec(withoutPrologue);
+    if (htmlTagMatch && /xmlns\s*=\s*['"]http:\/\/www\.w3\.org\/1999\/xhtml['"]/i.test(htmlTagMatch[1])) {
+        return true;
+    }
+    return false;
 }
 
 /**
@@ -121,6 +156,7 @@ export class ChapterFrame {
 
         this._suppressNativeScrollUntil = 0;
         this._nativeScrollSettleTimer = null;
+        this._lateImageSpacerTimer = null;
 
         this._isMountingPipeline = false;
         this._layoutLogChannel = null;
@@ -186,9 +222,8 @@ export class ChapterFrame {
             const initialMetrics = calculateLayoutMetrics(this._lastLayoutOptions);
             this._createIframeElement(initialMetrics, this._lastLayoutOptions);
 
-            // 3. Blob URL로 XHTML/HTML 문서 로드 (CSP self/blob 준수)
-            const isXhtml = /^\s*(<\?xml|<!DOCTYPE\s+html[^>]*XHTML)/i.test(rawHtml)
-                || rawHtml.includes('http://www.w3.org/1999/xhtml');
+            // 3. Blob URL로 XHTML/HTML 문서 로드 (CSP self/blob 준수 + strict XML 실패 시 text/html 1회 자가 폴백)
+            const isXhtml = detectXhtmlDocument(rawHtml);
             const mimeType = isXhtml ? 'application/xhtml+xml;charset=utf-8' : 'text/html;charset=utf-8';
             const blob = new Blob([rawHtml], { type: mimeType });
             this._blobUrl = URL.createObjectURL(blob);
@@ -197,6 +232,18 @@ export class ChapterFrame {
             if (!this._isValidMount(token)) return this;
 
             this.doc = this.iframe.contentDocument || this.iframe.contentWindow?.document || null;
+            if (isXhtml && this.doc && this.doc.getElementsByTagName('parsererror').length > 0) {
+                this.logger?.warn?.(`⚠️ [ChapterFrame:${this.spineIndex}] XHTML XML 파싱 오류 감지 ➔ text/html로 자가 폴백 재로드`);
+                const prevUrl = this._blobUrl;
+                this._blobUrl = URL.createObjectURL(new Blob([rawHtml], { type: 'text/html;charset=utf-8' }));
+                if (prevUrl) {
+                    try { URL.revokeObjectURL(prevUrl); } catch (e) {}
+                }
+                await this._loadIframeUrl(this._blobUrl, token);
+                if (!this._isValidMount(token)) return this;
+                this.doc = this.iframe.contentDocument || this.iframe.contentWindow?.document || null;
+            }
+
             if (!this.doc || !this.doc.body) {
                 throw new Error(`ChapterFrame(${this.spineIndex}) failed to acquire iframe document`);
             }
@@ -293,29 +340,31 @@ export class ChapterFrame {
             return this;
         } catch (err) {
             this._isMountingPipeline = false;
-            if (!this.isDestroyed) {
-                this.state = FrameState.FAILED;
-                this.logger?.error?.(`❌ [ChapterFrame:${this.spineIndex}] 마운트 실패:`, err);
+            if (this.isDestroyed) {
+                return this;
             }
+            this.state = FrameState.FAILED;
+            this.logger?.error?.(`❌ [ChapterFrame:${this.spineIndex}] 마운트 실패:`, err);
             throw err;
         }
     }
 
     /**
-     * 문서 내 <a href> 클릭을 감지해 HookBus('onLinkClick')로 중계합니다.
+     * 문서 내 <a href> / <area href> 클릭을 감지해 HookBus('onLinkClick')로 중계합니다.
      * @private
      */
     _bindLinkClickListener() {
         if (!this.doc || !this.hookBus || typeof this.hookBus.emitSync !== 'function') return;
         this.doc.addEventListener('click', (event) => {
             const targetEl = event.target?.nodeType === 3 ? event.target.parentElement : event.target;
-            const anchor = targetEl?.closest?.('a[href]');
+            const anchor = targetEl?.closest?.('a[href], area[href]');
             if (!anchor) return;
 
             const rawHref = anchor.getAttribute('href') || '';
-            if (!rawHref) return;
+            const trimmedHref = rawHref.trim();
+            if (!trimmedHref) return;
 
-            const isExternal = /^(https?:|mailto:|tel:)/i.test(rawHref);
+            const isExternal = /^(?:https?:|mailto:|tel:|sms:|ftp:|\/\/)/i.test(trimmedHref);
             const res = this.hookBus.emitSync('onLinkClick', {
                 spineIndex: this.spineIndex,
                 chapterHref: this.href,
@@ -510,37 +559,51 @@ export class ChapterFrame {
     }
 
     /**
-     * Blob URL을 iframe에 로드하고 완료까지 대기합니다.
+     * Blob URL을 iframe에 로드하고 완료 또는 abort까지 대기합니다.
      * @private
      */
     _loadIframeUrl(url, token) {
         return new Promise((resolve, reject) => {
-            if (!this.iframe || !this._isValidMount(token)) {
+            if (!this.iframe || !this._isValidMount(token) || this._abortController.signal.aborted) {
                 reject(new Error('Invalid mount state'));
                 return;
             }
 
+            let settled = false;
+            const cleanup = () => {
+                this.iframe?.removeEventListener('load', onLoad);
+                this.iframe?.removeEventListener('error', onError);
+                this._abortController.signal.removeEventListener('abort', onAbort);
+            };
             const onLoad = () => {
+                if (settled) return;
+                settled = true;
                 cleanup();
                 resolve();
             };
             const onError = () => {
+                if (settled) return;
+                settled = true;
                 cleanup();
                 reject(new Error(`Failed to load iframe blob for spine ${this.spineIndex}`));
             };
-            const cleanup = () => {
-                this.iframe?.removeEventListener('load', onLoad);
-                this.iframe?.removeEventListener('error', onError);
+            const onAbort = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                reject(new Error(`Aborted iframe load for spine ${this.spineIndex}`));
             };
 
-            this.iframe.addEventListener('load', onLoad, { once: true, signal: this._abortController.signal });
-            this.iframe.addEventListener('error', onError, { once: true, signal: this._abortController.signal });
+            this._abortController.signal.addEventListener('abort', onAbort, { once: true });
+            this.iframe.addEventListener('load', onLoad, { once: true });
+            this.iframe.addEventListener('error', onError, { once: true });
             this.iframe.src = url;
         });
     }
 
     /**
-     * 문서 내 웹폰트 및 이미지 디코딩 완료를 유한 시간 내에 대기합니다.
+     * 문서 내 웹폰트 및 이미지 디코딩 완료를 유한 시간 내에 대기하고,
+     * 타임아웃 이후 늦게 완료되는 이미지에 대해서는 끝 여백(Spacer)을 60ms 디바운스로 재동기화합니다.
      * @private
      */
     async _waitForFontsAndImages(token) {
@@ -556,7 +619,7 @@ export class ChapterFrame {
 
         const imgs = Array.from(this.doc.querySelectorAll('img'));
         if (imgs.length > 0) {
-            const imgPromises = imgs.slice(0, 12).map((img) => {
+            const imgPromises = imgs.slice(0, 32).map((img) => {
                 if (img.complete) {
                     return typeof img.decode === 'function' ? img.decode().catch(() => {}) : Promise.resolve();
                 }
@@ -566,6 +629,31 @@ export class ChapterFrame {
                 });
             });
             await Promise.race([Promise.all(imgPromises), waitTimeout(500)]);
+            if (!this._isValidMount(token)) return;
+
+            if (!this.isBaseline) {
+                const pendingImgs = imgs.filter((img) => !img.complete);
+                if (pendingImgs.length > 0) {
+                    const scheduleLateSpacerSync = () => {
+                        if (this.isDestroyed || this._mountToken !== token) return;
+                        if (this._lateImageSpacerTimer) clearTimeout(this._lateImageSpacerTimer);
+                        this._lateImageSpacerTimer = setTimeout(() => {
+                            this._lateImageSpacerTimer = null;
+                            if (this.isDestroyed || this.state !== FrameState.READY || !this.paginator || !this.doc?.body?.isConnected) {
+                                return;
+                            }
+                            this.paginator.ensureEndSpacer();
+                            this.syncViewportClipMask({ enabled: true });
+                        }, 60);
+                    };
+                    for (const pImg of pendingImgs) {
+                        pImg.addEventListener('load', scheduleLateSpacerSync, {
+                            once: true,
+                            signal: this._abortController.signal
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1019,6 +1107,10 @@ export class ChapterFrame {
         this._maskedBottomPx = 0;
         this._isMountingPipeline = false;
         this._clearNativeScrollSettleTimer();
+        if (this._lateImageSpacerTimer) {
+            clearTimeout(this._lateImageSpacerTimer);
+            this._lateImageSpacerTimer = null;
+        }
 
         if (this.hookBus && typeof this.hookBus.emitSync === 'function') {
             this.hookBus.emitSync('onFrameDestroy', {

@@ -203,6 +203,7 @@ export class EwbEngine {
 
     /**
      * 현재 설정된 테마 객체를 바탕으로 iframe 주입용 CSS 문자열을 생성합니다.
+     * - TTS 형광펜(.tts-reading-highlight) 및 호환 안내 블록(.ewb-recovery-placeholder)의 배경은 보호합니다.
      * @returns {string}
      */
     getThemeCss() {
@@ -218,11 +219,29 @@ export class EwbEngine {
                 }
             `);
         }
+        if (theme.backgroundColor) {
+            rules.push(`
+                body div:not(.tts-reading-highlight):not(.ewb-recovery-placeholder),
+                body p:not(.tts-reading-highlight),
+                body section:not(.ewb-recovery-placeholder),
+                body article, body main, body aside, body figure,
+                body table, body thead, body tbody, body tfoot, body tr, body th, body td,
+                body blockquote, body pre {
+                    background-color: transparent !important;
+                }
+            `);
+        }
         if (theme.textColor) {
             rules.push(`
                 body p, body div, body span, body li, body dt, body dd,
-                body blockquote, body pre, body h1, body h2, body h3, body h4, body h5, body h6,
-                body em, body strong, body b, body i {
+                body blockquote, body pre, body code, body kbd, body samp,
+                body h1, body h2, body h3, body h4, body h5, body h6,
+                body em, body strong, body b, body i, body small, body sub, body sup,
+                body mark, body del, body ins, body cite, body q, body abbr, body dfn,
+                body table, body caption, body thead, body tbody, body tfoot, body tr, body th, body td,
+                body figure, body figcaption, body aside, body section, body article, body main,
+                body label, body legend, body summary, body details, body address,
+                body ruby, body rt, body rp {
                     color: inherit !important;
                 }
             `);
@@ -307,7 +326,7 @@ export class EwbEngine {
      * @private
      */
     _normalizeLayoutOptions(partial = {}) {
-        const { slotMode, margins, ...rest } = partial;
+        const { slotMode, margins, userCss, source, ...rest } = partial;
         const normalized = { ...rest };
         if (margins && typeof margins === 'object') {
             if (margins.top !== undefined) normalized.marginTop = Number(margins.top);
@@ -330,8 +349,8 @@ export class EwbEngine {
     /** @private */
     _measureContainerSize() {
         const rect = this.container?.getBoundingClientRect?.();
-        const width = Math.max(300, Math.floor(rect?.width || this.container?.clientWidth || window.innerWidth));
-        const height = Math.max(240, Math.floor(rect?.height || this.container?.clientHeight || window.innerHeight));
+        const width = Math.max(200, Math.floor(rect?.width || this.container?.clientWidth || window.innerWidth));
+        const height = Math.max(200, Math.floor(rect?.height || this.container?.clientHeight || window.innerHeight));
         return { width, height };
     }
 
@@ -494,6 +513,7 @@ export class EwbEngine {
 
     /**
      * 📖 EPUB File/Blob 또는 이미 파싱된 Book 객체를 열어 초기 챕터를 준비합니다.
+     * - 파싱/초기 마운트 실패 시 상태를 IDLE로 안전 복구하고 자체 파싱한 Book 자원을 정리합니다.
      * @param {File|Blob|ArrayBuffer|Object} source
      * @param {Object} [options={}]
      * @param {number|string|Object} [options.initialLocation=0] - 초기 복원 위치 (index, CFI, href)
@@ -521,61 +541,95 @@ export class EwbEngine {
         let parsedBook = null;
         let ownsParsed = false;
 
-        if (isPreParsedBook) {
-            parsedBook = source;
-            ownsParsed = false;
-        } else {
-            parsedBook = await this.parser.parse(source);
-            ownsParsed = true;
-        }
-
-        if (this._isDestroyed || token !== this._openToken) {
-            if (ownsParsed && typeof parsedBook?.dispose === 'function') {
-                try { parsedBook.dispose(); } catch (e) {}
+        try {
+            if (isPreParsedBook) {
+                parsedBook = source;
+                ownsParsed = false;
+            } else {
+                parsedBook = await this.parser.parse(source);
+                ownsParsed = true;
             }
-            return null;
-        }
 
-        this.book = parsedBook;
-        this._ownsBookResources = ownsParsed;
-
-        await this.hookBus.emitAsync('onAfterParse', { book: this.book, engine: this }, { stopOnHandled: false });
-        if (this._isDestroyed || token !== this._openToken) {
-            return null;
-        }
-        this._setState(EngineState.READY);
-
-        if (options.autoMount !== false) {
-            await this.goTo(options.initialLocation ?? 0, { behavior: 'instant', source: 'open' });
             if (this._isDestroyed || token !== this._openToken) {
+                if (ownsParsed && typeof parsedBook?.dispose === 'function') {
+                    try { parsedBook.dispose(); } catch (e) {}
+                }
                 return null;
             }
-            this._setState(EngineState.ACTIVE);
-        }
 
-        return this.book;
+            this.book = parsedBook;
+            this._ownsBookResources = ownsParsed;
+
+            await this.hookBus.emitAsync('onAfterParse', { book: this.book, engine: this }, { stopOnHandled: false });
+            if (this._isDestroyed || token !== this._openToken) {
+                if (ownsParsed && this.book === parsedBook && typeof parsedBook?.dispose === 'function') {
+                    try { parsedBook.dispose(); } catch (e) {}
+                    this.book = null;
+                    this._ownsBookResources = false;
+                }
+                return null;
+            }
+            this._setState(EngineState.READY);
+
+            if (options.autoMount !== false) {
+                await this.goTo(options.initialLocation ?? 0, { behavior: 'instant', source: 'open' });
+                if (this._isDestroyed || token !== this._openToken) {
+                    return null;
+                }
+                this._setState(EngineState.ACTIVE);
+            }
+
+            return this.book;
+        } catch (err) {
+            if (!this._isDestroyed && token === this._openToken) {
+                this.slots?.cancelAllPending?.();
+                if (ownsParsed && typeof parsedBook?.dispose === 'function') {
+                    try { parsedBook.dispose(); } catch (e) {}
+                }
+                this.book = null;
+                this._ownsBookResources = false;
+                this._setState(EngineState.IDLE);
+            }
+            throw err;
+        }
     }
 
     /**
-     * 특정 챕터(spineIndex)의 리소스 해석 완료 HTML 문자열을 로드합니다.
+     * 특정 챕터(spineIndex)의 HTML 문자열을 로드합니다.
+     * - resolved: true(기본)는 리소스가 Blob URL로 치환된 HTML을, resolved: false는 검색용 원시 HTML을 반환합니다.
+     * @param {number} spineIndex
+     * @param {Object} [options={}]
+     * @param {boolean} [options.resolved=true]
+     * @returns {Promise<string>}
+     */
+    async loadChapterHtml(spineIndex, options = {}) {
+        return this._loadResolvedChapterHtml(spineIndex, options);
+    }
+
+    /**
+     * 특정 챕터(spineIndex)의 Blob 치환 없는 원시 HTML 문자열을 로드합니다. (본문 검색 전용)
      * @param {number} spineIndex
      * @returns {Promise<string>}
      */
-    async loadChapterHtml(spineIndex) {
-        return this._loadResolvedChapterHtml(spineIndex);
+    async loadChapterRawHtml(spineIndex) {
+        return this._loadResolvedChapterHtml(spineIndex, { resolved: false });
     }
 
     /** @private */
-    async _loadResolvedChapterHtml(spineIndex) {
+    async _loadResolvedChapterHtml(spineIndex, options = {}) {
         if (!this.book || !this.book.sections?.[spineIndex]) {
             throw new Error(`Invalid spineIndex: ${spineIndex}`);
         }
         const section = this.book.sections[spineIndex];
-        if (typeof section.loadResolvedHtml === 'function') {
+        const useResolved = options?.resolved !== false;
+        if (useResolved && typeof section.loadResolvedHtml === 'function') {
             return section.loadResolvedHtml();
         }
         if (typeof section.loadHtml === 'function') {
             return section.loadHtml();
+        }
+        if (typeof section.loadResolvedHtml === 'function') {
+            return section.loadResolvedHtml();
         }
         throw new Error(`Section(${spineIndex}) has no HTML loader`);
     }
@@ -617,7 +671,18 @@ export class EwbEngine {
                 targetSpine = matched.spineIndex;
                 if (matched.anchorId) {
                     const id = matched.anchorId;
-                    resolvedRangeOrEl = (doc) => doc.getElementById(id) || doc.querySelector(`[name="${id}"]`);
+                    resolvedRangeOrEl = (doc) => {
+                        const byId = doc.getElementById(id);
+                        if (byId) return byId;
+                        try {
+                            const escaped = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+                                ? CSS.escape(id)
+                                : id.replace(/["\\]/g, '\\$&');
+                            return doc.querySelector(`[name="${escaped}"]`);
+                        } catch (e) {
+                            return null;
+                        }
+                    };
                 }
             }
         }
@@ -675,7 +740,7 @@ export class EwbEngine {
         try { decodedPath = decodeURIComponent(decodedPath); } catch (e) {}
         try { anchorId = decodeURIComponent(anchorId); } catch (e) {}
 
-        const cleanTarget = decodedPath.replace(/^(OEBPS|EPUB|OPS)\//i, '').toLowerCase();
+        const cleanTarget = decodedPath.split('?')[0].replace(/^(OEBPS|EPUB|OPS)\//i, '').toLowerCase();
         const filename = cleanTarget.split('/').pop();
 
         const sections = this.book?.sections || [];
@@ -691,7 +756,7 @@ export class EwbEngine {
     }
 
     /**
-     * 다음 페이지 이동 (챕터 끝 경계 시 다음 챕터 첫 페이지로 0ms 전환, 도서 끝 경계 시 null 반환)
+     * 다음 페이지 이동 (챕터 끝 경계 시 다음 챕터 첫 페이지로 0ms 전환, 도서 끝 경계·훅 중단 시 null 반환)
      * @param {Object} [options={}]
      * @param {string} [options.source='api'] - 입력 출처 식별자
      * @returns {Promise<Object|null>}
@@ -716,7 +781,7 @@ export class EwbEngine {
     }
 
     /**
-     * 이전 페이지 이동 (챕터 시작 경계 시 이전 챕터 마지막 페이지로 0ms 전환, 도서 시작 경계 시 null 반환)
+     * 이전 페이지 이동 (챕터 시작 경계 시 이전 챕터 마지막 페이지로 0ms 전환, 도서 시작 경계·훅 중단 시 null 반환)
      * @param {Object} [options={}]
      * @param {string} [options.source='api'] - 입력 출처 식별자
      * @returns {Promise<Object|null>}
@@ -741,7 +806,7 @@ export class EwbEngine {
     }
 
     /**
-     * 다음 챕터로 이동합니다. (기본: 첫 페이지 'start', 도서 끝 경계 시 null 반환)
+     * 다음 챕터로 이동합니다. (기본: 첫 페이지 'start', 도서 끝 경계·훅 중단 시 null 반환)
      * @param {Object} [options={}]
      * @param {'start'|'end'} [options.position='start']
      * @param {string} [options.source='api'] - 입력 출처 식별자
@@ -759,7 +824,7 @@ export class EwbEngine {
     }
 
     /**
-     * 이전 챕터로 이동합니다. (기본: 첫 페이지 'start', 필요 시 { position: 'end' } 지정 가능, 도서 시작 경계 시 null 반환)
+     * 이전 챕터로 이동합니다. (기본: 첫 페이지 'start', 필요 시 { position: 'end' } 지정 가능, 도서 시작 경계·훅 중단 시 null 반환)
      * @param {Object} [options={}]
      * @param {'start'|'end'} [options.position='start']
      * @param {string} [options.source='api'] - 입력 출처 식별자
@@ -833,9 +898,10 @@ export class EwbEngine {
 
     /**
      * 픽셀 단위 스크롤 (마우스 휠 / 터치 폴백 / 자동 스크롤용 — 연속 스크롤 보장을 위해 하단 마스킹 해제)
+     * - silentRelocate: true 지정 시 연속 스크롤 프레임마다 무거운 라인/CFI 연산 및 relocate 발행을 생략합니다.
      * @param {number} deltaPx - 이동할 픽셀 변화량
-     * @param {'instant'|'smooth'|Object} [behaviorOrOptions='instant'] - 전환 방식 또는 { behavior, source } 옵션
-     * @param {Object} [extraOptions={}] - { source } 추가 옵션
+     * @param {'instant'|'smooth'|Object} [behaviorOrOptions='instant'] - 전환 방식 또는 { behavior, source, silentRelocate } 옵션
+     * @param {Object} [extraOptions={}] - { source, silentRelocate } 추가 옵션
      * @returns {{ moved: boolean, atBoundary: 'start'|'end'|null }}
      */
     scrollByPixels(deltaPx, behaviorOrOptions = 'instant', extraOptions = {}) {
@@ -844,9 +910,10 @@ export class EwbEngine {
         const isObj = behaviorOrOptions && typeof behaviorOrOptions === 'object';
         const behavior = isObj ? (behaviorOrOptions.behavior || 'instant') : (behaviorOrOptions || 'instant');
         const source = (isObj ? behaviorOrOptions.source : extraOptions?.source) || 'api';
+        const silentRelocate = Boolean(isObj ? behaviorOrOptions.silentRelocate : extraOptions?.silentRelocate);
         const res = frame.scrollByPixels(deltaPx, behavior);
         frame.syncViewportClipMask({ enabled: false });
-        if (res.moved) this._emitRelocate('scrollByPixels', source);
+        if (res.moved && !silentRelocate) this._emitRelocate('scrollByPixels', source);
         return res;
     }
 
@@ -864,13 +931,17 @@ export class EwbEngine {
     }
 
     /**
-     * 레이아웃/타이포그래피/여백 옵션을 갱신하고 읽던 줄 위치를 유지한 채 재조판합니다.
-     * @param {Object} [partialOptions={}] - margins 객체 또는 개별 옵션 지원
+     * 레이아웃/타이포그래피/여백(및 선택적 userCss) 옵션을 갱신하고 읽던 줄 위치를 유지한 채 1회 재조판합니다.
+     * @param {Object} [partialOptions={}] - margins 객체, userCss 또는 개별 옵션 지원
      */
     setLayoutOptions(partialOptions = {}) {
         if (this._isDestroyed) return;
         if (partialOptions.slotMode) {
             this.slots.setSlotMode(partialOptions.slotMode);
+        }
+        if (partialOptions.userCss !== undefined) {
+            this._userCss = partialOptions.userCss || '';
+            this.slots.forEachFrame((frame) => frame.setUserStyle(this._userCss));
         }
         const normalized = this._normalizeLayoutOptions(partialOptions);
         if (normalized.backgroundColor !== undefined) {
@@ -1014,9 +1085,10 @@ export class EwbEngine {
 
         const metrics = frame.getMetrics();
         const spineCount = Math.max(1, this.book?.sections?.length || 1);
-        const chapterFraction = metrics.totalPages > 0
-            ? (metrics.currentPage / metrics.totalPages)
-            : 0;
+        const isLastChapterEnd = frame.spineIndex >= spineCount - 1 && Boolean(metrics.atEnd);
+        const chapterFraction = isLastChapterEnd
+            ? 1
+            : (metrics.totalPages > 0 ? (metrics.currentPage / metrics.totalPages) : 0);
         const fraction = Math.min(1, Math.max(0, (frame.spineIndex + chapterFraction) / spineCount));
 
         const firstLine = frame.getFirstVisibleLine({ resolveLineText: true });
@@ -1054,49 +1126,86 @@ export class EwbEngine {
         };
     }
 
-    /** @private */
+    /**
+     * 전체 경로 일치 우선 ➔ 파일명 일치 ➔ 역방향 소유 스파인 탐색 순으로 현재 챕터의 TOC 항목을 찾습니다.
+     * @private
+     */
     _findTocItemForSpine(spineIndex) {
         const toc = this.book?.toc || [];
-        const targetHref = (this.book?.sections?.[spineIndex]?.href || '').split('#')[0].split('/').pop().toLowerCase();
-        if (targetHref) {
-            const stack = [...toc];
-            while (stack.length > 0) {
-                const item = stack.shift();
-                const itemFile = (item.href || '').split('#')[0].split('/').pop().toLowerCase();
-                if (itemFile === targetHref) return item;
-                if (Array.isArray(item.subitems)) stack.unshift(...item.subitems);
+        const sections = this.book?.sections || [];
+        if (toc.length === 0 || sections.length === 0) return null;
+
+        const flatToc = [];
+        const walk = (items) => {
+            for (const item of items) {
+                if (!item) continue;
+                const cleanPath = (item.href || '').split('#')[0].replace(/^\/+/, '').toLowerCase();
+                const fileName = cleanPath.split('/').pop();
+                flatToc.push({ item, cleanPath, fileName });
+                if (Array.isArray(item.subitems) && item.subitems.length > 0) {
+                    walk(item.subitems);
+                }
+            }
+        };
+        walk(toc);
+
+        const safeIdx = Math.min(sections.length - 1, Math.max(0, Number(spineIndex) || 0));
+        for (let idx = safeIdx; idx >= 0; idx--) {
+            const secPath = (sections[idx]?.href || '').split('#')[0].replace(/^\/+/, '').toLowerCase();
+            if (!secPath) continue;
+
+            const exactMatch = flatToc.find((entry) => entry.cleanPath === secPath);
+            if (exactMatch) return exactMatch.item;
+
+            const secFile = secPath.split('/').pop();
+            if (secFile) {
+                const fileMatch = flatToc.find((entry) => entry.fileName === secFile);
+                if (fileMatch) return fileMatch.item;
             }
         }
-        return toc[spineIndex] || null;
+
+        return null;
     }
 
     /**
-     * 🔍 전체 책 본문 비동기 검색 제너레이터
+     * 🔍 전체 책 본문 비동기 검색 제너레이터 (비-Blob 원시 HTML 로드 및 챕터 내 다중 매칭 지원)
      * @param {string} query - 검색어
      * @yields {{ spineIndex: number, cfi: string, excerpt: string }}
      */
     async *search(query) {
-        const q = String(query || '').trim();
+        const q = String(query || '').replace(/\s+/g, ' ').trim();
         if (!q || !this.book?.sections) return;
         const lowerQ = q.toLowerCase();
+        const step = Math.max(1, lowerQ.length);
 
         for (let i = 0; i < this.book.sections.length; i++) {
             if (this._isDestroyed) return;
-            const html = await this._loadResolvedChapterHtml(i).catch(() => '');
+            const html = await this._loadResolvedChapterHtml(i, { resolved: false }).catch(() => '');
             if (!html) continue;
 
+            const blockSpacedHtml = html.replace(/<\/(p|div|h[1-6]|li|tr|td|th|blockquote|section|article)\s*>|<br\s*\/?>/gi, '</$1> ');
             const parser = new DOMParser();
-            const doc = parser.parseFromString(html, 'text/html');
-            const text = doc.body?.textContent || '';
-            const idx = text.toLowerCase().indexOf(lowerQ);
-            if (idx !== -1) {
+            const doc = parser.parseFromString(blockSpacedHtml, 'text/html');
+            const text = (doc.body?.textContent || '').replace(/\s+/g, ' ').trim();
+            if (!text) continue;
+
+            const lowerText = text.toLowerCase();
+            let searchFrom = 0;
+            let countInChapter = 0;
+
+            while (searchFrom <= lowerText.length - lowerQ.length && countInChapter < 25) {
+                const idx = lowerText.indexOf(lowerQ, searchFrom);
+                if (idx === -1) break;
+
                 const start = Math.max(0, idx - 25);
                 const end = Math.min(text.length, idx + q.length + 35);
                 yield {
                     spineIndex: i,
                     cfi: this.cfiCodec.buildSectionCfi(i, this.book),
-                    excerpt: text.slice(start, end).replace(/\s+/g, ' ').trim()
+                    excerpt: text.slice(start, end).trim()
                 };
+                countInChapter++;
+                searchFrom = idx + step;
             }
         }
     }
