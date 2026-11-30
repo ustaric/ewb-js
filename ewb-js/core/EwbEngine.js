@@ -3,6 +3,7 @@
  * - 🧩 [Mod/Plugin 아키텍처] HookBus(중계소) + EngineContext(API 집합소) + engine.use(mod)/unuse(mod) 지원
  * - 🎨 [테마 API 분리] setTheme / getTheme로 userCss(폰트/문단)를 유지한 채 배경색·글자색·링크색 0ms 즉시 전환
  * - 🪟 [슬롯 통합] SlotController를 통해 single / triple 슬롯 모드 및 0ms 챕터 전환 기본 제공
+ * - 💤 [절전/재개 계약] suspend() / resume()으로 EngineState.SUSPENDED 전환 시 인접 프리로드 중단·대기 슬롯 해제 및 복귀 재개
  * - 📐 [한 줄 스냅 & 부드러운 스크롤] ViewportSnap + PaginatorLayout 기반으로 가로/세로/애니메이션 제어
  * - 📱 [네이티브 스크롤 정착 동기화] scrolled 모드 네이티브 스크롤 정착 시 1회 relocate 발행
  * - 🧭 [입력 출처(source) 계약] trigger(동작) + source(입력 장치/호출자)를 엔진 로그 및 relocate 이벤트에 일관 전달
@@ -24,6 +25,7 @@ export const EngineState = {
     OPENING: 'OPENING',
     READY: 'READY',
     ACTIVE: 'ACTIVE',
+    SUSPENDED: 'SUSPENDED',
     DESTROYED: 'DESTROYED'
 };
 
@@ -62,6 +64,7 @@ export class EwbEngine {
 
         this.state = EngineState.IDLE;
         this._isDestroyed = false;
+        this._isSuspended = false;
         this._openToken = 0;
 
         this._baseBackgroundColor = options.backgroundColor || 'transparent';
@@ -119,6 +122,13 @@ export class EwbEngine {
             getSpineCount: () => this.book?.sections?.length || 0,
             getLayoutOptions: () => this._getEffectiveLayoutOptions(),
             getUserCss: () => this._userCss,
+            canPreload: () => (
+                !this._isDestroyed &&
+                !this._isSuspended &&
+                this.state !== EngineState.IDLE &&
+                this.state !== EngineState.SUSPENDED &&
+                this.state !== EngineState.DESTROYED
+            ),
             hookBus: this.hookBus,
             logger: this.logger
         });
@@ -506,6 +516,7 @@ export class EwbEngine {
     /** @private */
     _setState(nextState) {
         const prev = this.state;
+        this._isSuspended = nextState === EngineState.SUSPENDED;
         if (prev === nextState) return;
         this.state = nextState;
         this._emit('stateChange', { prev, next: nextState });
@@ -569,11 +580,14 @@ export class EwbEngine {
                 }
                 return null;
             }
+            if (this._isSuspended) {
+                return this.book;
+            }
             this._setState(EngineState.READY);
 
             if (options.autoMount !== false) {
                 await this.goTo(options.initialLocation ?? 0, { behavior: 'instant', source: 'open' });
-                if (this._isDestroyed || token !== this._openToken) {
+                if (this._isDestroyed || token !== this._openToken || this._isSuspended) {
                     return null;
                 }
                 this._setState(EngineState.ACTIVE);
@@ -592,6 +606,74 @@ export class EwbEngine {
             }
             throw err;
         }
+    }
+
+    /**
+     * 💤 엔진을 절전(SUSPENDED) 상태로 전환하고 진행 중이던 인접 프리로드 및 대기 슬롯을 즉시 중단·삭제합니다.
+     * - 활성 프레임(currentFrame)과 파싱된 Book 자원은 보존해 resume() 호출 시 즉시 재개할 수 있습니다.
+     * @param {Object} [options={}]
+     * @param {string} [options.caller='EwbEngine:suspend'] - 호출자 컨텍스트
+     * @returns {void}
+     */
+    suspend(options = {}) {
+        if (this._isDestroyed || this.state === EngineState.IDLE || this.state === EngineState.DESTROYED) {
+            return;
+        }
+
+        const caller = options?.caller || 'EwbEngine:suspend';
+        const prevState = this.state;
+
+        if (this._resizeTimer) {
+            clearTimeout(this._resizeTimer);
+            this._resizeTimer = null;
+        }
+
+        this._setState(EngineState.SUSPENDED);
+        this.slots?.pausePreload?.();
+        this.slots?.getCurrentFrame?.()?._clearNativeScrollSettleTimer?.();
+
+        this._log.trace({
+            action: 'suspend',
+            caller,
+            state: this.state,
+            delta: `${prevState} -> ${this.state}`,
+            result: 'preload halted and standby slots cleared'
+        });
+    }
+
+    /**
+     * ⏰ 절전(SUSPENDED) 상태의 엔진을 활성(ACTIVE) 상태로 복귀시키고 뷰포트 보정 및 인접 프리로드를 재개합니다.
+     * @param {Object} [options={}]
+     * @param {string} [options.caller='EwbEngine:resume'] - 호출자 컨텍스트
+     * @returns {void}
+     */
+    resume(options = {}) {
+        if (this._isDestroyed || this.state !== EngineState.SUSPENDED) {
+            return;
+        }
+
+        const caller = options?.caller || 'EwbEngine:resume';
+        const prevState = this.state;
+
+        this._setState(EngineState.ACTIVE);
+
+        const currSize = this._measureContainerSize();
+        const sizeChanged = currSize.width !== this._lastObservedSize.width || currSize.height !== this._lastObservedSize.height;
+
+        if (sizeChanged) {
+            this._lastObservedSize = currSize;
+            this.relayout({ source: 'resume' });
+        }
+
+        this.slots?.resumePreload?.();
+
+        this._log.trace({
+            action: 'resume',
+            caller,
+            state: this.state,
+            delta: `${prevState} -> ${this.state} (sizeChanged=${sizeChanged})`,
+            result: 'active and adjacent preload resumed'
+        });
     }
 
     /**
@@ -645,6 +727,10 @@ export class EwbEngine {
     async goTo(target, options = {}) {
         if (this._isDestroyed || !this.book) return null;
 
+        if (this.state === EngineState.SUSPENDED || this._isSuspended) {
+            this._setState(EngineState.READY);
+        }
+
         const behavior = options.behavior || 'instant';
         const source = options.source || 'api';
         let targetSpine = 0;
@@ -688,7 +774,7 @@ export class EwbEngine {
         }
 
         const frame = await this.slots.mountChapter(targetSpine, 'start');
-        if (!frame || this._isDestroyed) return null;
+        if (!frame || this._isDestroyed || this._isSuspended) return null;
 
         let resolvedDomTarget = null;
         if (resolvedRangeOrEl && frame.doc) {
@@ -756,21 +842,21 @@ export class EwbEngine {
     }
 
     /**
-     * 다음 페이지 이동 (챕터 끝 경계 시 다음 챕터 첫 페이지로 0ms 전환, 도서 끝 경계·훅 중단 시 null 반환)
+     * 다음 페이지 이동 (챕터 끝 경계 시 다음 챕터 첫 페이지로 0ms 전환, 도서 끝 경계·절전·훅 중단 시 null 반환)
      * @param {Object} [options={}]
      * @param {string} [options.source='api'] - 입력 출처 식별자
      * @returns {Promise<Object|null>}
      */
     async nextPage(options = {}) {
         const frame = this.slots.getCurrentFrame();
-        if (!frame || this._isDestroyed) return null;
+        if (!frame || this._isDestroyed || this._isSuspended) return null;
 
         const behavior = options.behavior || this.layoutOptions.transition;
         const source = options.source || 'api';
         const res = frame.nextPage(options);
         if (!res.moved && res.atBoundary === 'end') {
             const nextFrame = await this.slots.moveChapter('next', { initialPosition: 'start' });
-            if (!nextFrame || this._isDestroyed) return null;
+            if (!nextFrame || this._isDestroyed || this._isSuspended) return null;
             nextFrame.syncViewportClipMask({ enabled: true });
             this._emit('chapterChange', { spineIndex: nextFrame.spineIndex, direction: 'next', frame: nextFrame });
             this._emit('load', { spineIndex: nextFrame.spineIndex, doc: nextFrame.doc, frame: nextFrame });
@@ -781,21 +867,21 @@ export class EwbEngine {
     }
 
     /**
-     * 이전 페이지 이동 (챕터 시작 경계 시 이전 챕터 마지막 페이지로 0ms 전환, 도서 시작 경계·훅 중단 시 null 반환)
+     * 이전 페이지 이동 (챕터 시작 경계 시 이전 챕터 마지막 페이지로 0ms 전환, 도서 시작 경계·절전·훅 중단 시 null 반환)
      * @param {Object} [options={}]
      * @param {string} [options.source='api'] - 입력 출처 식별자
      * @returns {Promise<Object|null>}
      */
     async prevPage(options = {}) {
         const frame = this.slots.getCurrentFrame();
-        if (!frame || this._isDestroyed) return null;
+        if (!frame || this._isDestroyed || this._isSuspended) return null;
 
         const behavior = options.behavior || this.layoutOptions.transition;
         const source = options.source || 'api';
         const res = frame.prevPage(options);
         if (!res.moved && res.atBoundary === 'start') {
             const prevFrame = await this.slots.moveChapter('prev', { initialPosition: 'end' });
-            if (!prevFrame || this._isDestroyed) return null;
+            if (!prevFrame || this._isDestroyed || this._isSuspended) return null;
             prevFrame.syncViewportClipMask({ enabled: true });
             this._emit('chapterChange', { spineIndex: prevFrame.spineIndex, direction: 'prev', frame: prevFrame });
             this._emit('load', { spineIndex: prevFrame.spineIndex, doc: prevFrame.doc, frame: prevFrame });
@@ -806,17 +892,18 @@ export class EwbEngine {
     }
 
     /**
-     * 다음 챕터로 이동합니다. (기본: 첫 페이지 'start', 도서 끝 경계·훅 중단 시 null 반환)
+     * 다음 챕터로 이동합니다. (기본: 첫 페이지 'start', 도서 끝 경계·절전·훅 중단 시 null 반환)
      * @param {Object} [options={}]
      * @param {'start'|'end'} [options.position='start']
      * @param {string} [options.source='api'] - 입력 출처 식별자
      * @returns {Promise<Object|null>}
      */
     async nextChapter(options = {}) {
+        if (this._isDestroyed || this._isSuspended) return null;
         const initialPosition = options.position === 'end' ? 'end' : 'start';
         const source = options.source || 'api';
         const nextFrame = await this.slots.moveChapter('next', { initialPosition });
-        if (!nextFrame || this._isDestroyed) return null;
+        if (!nextFrame || this._isDestroyed || this._isSuspended) return null;
         nextFrame.syncViewportClipMask({ enabled: true });
         this._emit('chapterChange', { spineIndex: nextFrame.spineIndex, direction: 'next', frame: nextFrame });
         this._emit('load', { spineIndex: nextFrame.spineIndex, doc: nextFrame.doc, frame: nextFrame });
@@ -824,17 +911,18 @@ export class EwbEngine {
     }
 
     /**
-     * 이전 챕터로 이동합니다. (기본: 첫 페이지 'start', 필요 시 { position: 'end' } 지정 가능, 도서 시작 경계·훅 중단 시 null 반환)
+     * 이전 챕터로 이동합니다. (기본: 첫 페이지 'start', 필요 시 { position: 'end' } 지정 가능, 도서 시작 경계·절전·훅 중단 시 null 반환)
      * @param {Object} [options={}]
      * @param {'start'|'end'} [options.position='start']
      * @param {string} [options.source='api'] - 입력 출처 식별자
      * @returns {Promise<Object|null>}
      */
     async prevChapter(options = {}) {
+        if (this._isDestroyed || this._isSuspended) return null;
         const initialPosition = options.position === 'end' ? 'end' : 'start';
         const source = options.source || 'api';
         const prevFrame = await this.slots.moveChapter('prev', { initialPosition });
-        if (!prevFrame || this._isDestroyed) return null;
+        if (!prevFrame || this._isDestroyed || this._isSuspended) return null;
         prevFrame.syncViewportClipMask({ enabled: true });
         this._emit('chapterChange', { spineIndex: prevFrame.spineIndex, direction: 'prev', frame: prevFrame });
         this._emit('load', { spineIndex: prevFrame.spineIndex, doc: prevFrame.doc, frame: prevFrame });
@@ -850,7 +938,7 @@ export class EwbEngine {
      */
     goToPage(pageIndex, behaviorOrOptions, extraOptions = {}) {
         const frame = this.slots.getCurrentFrame();
-        if (!frame || this._isDestroyed) return null;
+        if (!frame || this._isDestroyed || this._isSuspended) return null;
         const isObj = behaviorOrOptions && typeof behaviorOrOptions === 'object';
         const requestedBehavior = isObj ? behaviorOrOptions.behavior : behaviorOrOptions;
         const source = (isObj ? behaviorOrOptions.source : extraOptions?.source) || 'api';
@@ -869,7 +957,7 @@ export class EwbEngine {
      */
     goToEnd(options = {}) {
         const frame = this.slots.getCurrentFrame();
-        if (!frame || this._isDestroyed) return null;
+        if (!frame || this._isDestroyed || this._isSuspended) return null;
         const source = options?.source || 'api';
         const res = frame.goToEnd();
         frame.syncViewportClipMask({ enabled: true });
@@ -886,7 +974,7 @@ export class EwbEngine {
      */
     scrollToTarget(target, behaviorOrOptions = 'instant', extraOptions = {}) {
         const frame = this.slots.getCurrentFrame();
-        if (!frame || this._isDestroyed) return null;
+        if (!frame || this._isDestroyed || this._isSuspended) return null;
         const isObj = behaviorOrOptions && typeof behaviorOrOptions === 'object';
         const behavior = isObj ? (behaviorOrOptions.behavior || 'instant') : (behaviorOrOptions || 'instant');
         const source = (isObj ? behaviorOrOptions.source : extraOptions?.source) || 'api';
@@ -906,7 +994,7 @@ export class EwbEngine {
      */
     scrollByPixels(deltaPx, behaviorOrOptions = 'instant', extraOptions = {}) {
         const frame = this.slots.getCurrentFrame();
-        if (!frame) return { moved: false, atBoundary: null };
+        if (!frame || this._isDestroyed || this._isSuspended) return { moved: false, atBoundary: null };
         const isObj = behaviorOrOptions && typeof behaviorOrOptions === 'object';
         const behavior = isObj ? (behaviorOrOptions.behavior || 'instant') : (behaviorOrOptions || 'instant');
         const source = (isObj ? behaviorOrOptions.source : extraOptions?.source) || 'api';
@@ -1011,6 +1099,7 @@ export class EwbEngine {
      * @param {string} [options.source='relayout']
      */
     relayout(options = {}) {
+        if (this._isDestroyed || this._isSuspended) return;
         const frame = this.slots.getCurrentFrame();
         let anchorRange = null;
 
@@ -1317,6 +1406,7 @@ export class EwbEngine {
     destroy() {
         if (this._isDestroyed) return;
         this._isDestroyed = true;
+        this._isSuspended = false;
         this._openToken++;
 
         if (this._resizeTimer) {

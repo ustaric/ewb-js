@@ -9,7 +9,7 @@
 ## 주요 특징
 
 - **독립 iframe 격리 렌더링 (`ChapterFrame`)**: 각 챕터(Spine)를 독립 iframe으로 마운트해 챕터 간 CSS 오염을 막고 표준 EPUB CFI 무결성을 유지합니다. 프롤로그/루트 `<html>` 태그 기반 XHTML 판별과 `parsererror` 감지 시 `text/html` 1회 자가 폴백, `abort` 시 대기 중 로드의 즉시 해제, 백그라운드 탭 `requestAnimationFrame` 타임아웃 상한 및 지연 이미지 `Spacer` 재동기화를 내장합니다.
-- **단일 / 트리플 슬롯 전환 & 경합 방어 (`SlotController`)**: `slotMode: 'triple'`(현재 ± 1 챕터 유휴 사전 조판으로 0ms 전환)과 경량 `'single'` 모드를 생성자나 런타임에서 자유롭게 전환할 수 있으며, 프리로드 실패 프레임 즉시 회수·`FAILED` 프레임 재사용 차단·승격 중 프레임 보호·`_transitionToken` 기반 동시 전환 락 방어·마운트 중 대기 슬롯 설정 동기화를 내장합니다.
+- **단일 / 트리플 슬롯 전환 & 경합 방어 (`SlotController`)**: `slotMode: 'triple'`(현재 ± 1 챕터 유휴 사전 조판으로 0ms 전환)과 경량 `'single'` 모드를 생성자나 런타임에서 자유롭게 전환할 수 있으며, 프리로드 실패 프레임 즉시 회수·`FAILED` 프레임 재사용 차단·승격 중 프레임 보호·`_transitionToken` 기반 동시 전환 락 방어·마운트 중 대기 슬롯 설정 동기화를 내장합니다. 또한 `EwbEngine.suspend()` / `resume()`(`EngineState.SUSPENDED`)과 연동되어 절전 전환 시 프리로드 파이프라인을 즉시 중단하고 대기 슬롯(`prevFrame`, `nextFrame`)을 일괄 해제하며 재개 시 복원합니다.
 - **짝수 베이스라인 조판 & 한 줄 스냅 (`ViewportSnap`, `PaginatorLayout`)**:
   - `paginated` 모드: 1단/2단(`auto`, `single`, `double`) CSS Multi-column 조판(2단 물리 최소폭 `240 + gap` 미달 시 1단 자동 일치), 2단 마지막 페이지 홀수 컬럼 여백 보정 및 미세 가로 오버플로우 허용·DOM 최대 스크롤 한계(`domMaxScroll`) 기반 `atEnd` 데드락 방지
   - `scrolled` 모드: 가용 높이 기반 정수 줄 높이 스냅, 상단 소형 빈 줄 스킵(`skipLeadingBlankLines`), 하단 걸침 줄 `clip-path` 마스킹, 텍스트 및 비텍스트 말미 요소(`hr`, `audio[controls]`, `iframe`, `object`, `embed`) 실측 기반 정수배 End Spacer 마감, 네이티브 스크롤 140ms 정착 동기화(`onNativeScrollEnd`), UTF-16 서로게이트 경계 보호 및 `display: contents` 래퍼 라인 수집 지원
@@ -226,6 +226,10 @@
     const loc = engine.getCurrentLocation();
     const metrics = engine.getViewportMetrics();
     const clip = engine.getClippingMetrics();
+
+    // 절전(SUSPENDED) 전환 시 인접 프리로드 중단·대기 슬롯 해제 및 복귀 재개
+    engine.suspend();
+    engine.resume();
 
     // 뷰어 종료 시 모든 슬롯·Mod·Blob URL·Observer 일괄 정리
     engine.destroy();

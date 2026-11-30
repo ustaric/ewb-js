@@ -3,9 +3,10 @@
  * - 🎛️ [모드 선택 내장] slotMode: 'single' | 'triple' 옵션으로 경량 1슬롯과 3챕터 사전 대기 자유 전환
  * - ⚡ [0ms 무중단 전환] 대기 중인 Frame이 READY면 DOM 이동 없이 활성화/비활성화 포인터만 스왑
  * - 🎯 [진입 위치 지정] moveChapter(direction, { initialPosition })로 챕터 점프('start')와 페이지 경계 넘김('end') 구분
+ * - ⏸️ [절전 프리로드 중단/재개] pausePreload() 시 프리로드 예약·진행 중단 및 대기 슬롯(prev/next) 일괄 해제, resumePreload()로 재개
  * - 🛡️ [연타·레이스 방어] _transitionToken 전환 락 격리, _sessionToken 세대 대조, _promotingFrame 보호, FAILED 프레임 재사용 차단
  * - 🧹 [슬라이딩 GC] 지나간 원거리 슬롯(현재±2 이상)은 유휴 시간에 안전 해제해 메모리 3챕터 이하 유지
- * - 📋 [슬롯/프리로드 추적] setSlotMode, mountChapter, moveChapter, scheduleAdjacentPreload 예약·가동 전 구간 4대 컨텍스트 trace 탑재
+ * - 📋 [슬롯/프리로드 추적] setSlotMode, mountChapter, moveChapter, pausePreload, resumePreload, scheduleAdjacentPreload 전 구간 4대 컨텍스트 trace 탑재
  * 파일 경로: web/ewb-js/core/SlotController.js
  * @module ewb-js/core/SlotController
  */
@@ -25,6 +26,7 @@ export class SlotController {
      * @param {() => number} options.getSpineCount - 전체 챕터 수 조회기
      * @param {() => Object} options.getLayoutOptions - 현재 레이아웃 설정 조회기
      * @param {() => string} options.getUserCss - 현재 사용자 스타일 CSS 조회기
+     * @param {() => boolean} [options.canPreload] - 프리로드 파이프라인 실행 허용 여부 조회기
      * @param {Object|null} [options.hookBus=null] - HookBus 중계소
      * @param {Object|null} [options.logger=null] - EngineLogger 또는 child 로거
      */
@@ -36,6 +38,7 @@ export class SlotController {
         this.getSpineCount = options.getSpineCount || (() => 0);
         this.getLayoutOptions = options.getLayoutOptions || (() => ({}));
         this.getUserCss = options.getUserCss || (() => '');
+        this.canPreload = typeof options.canPreload === 'function' ? options.canPreload : (() => true);
         this.hookBus = options.hookBus || null;
         this.logger = options.logger || null;
 
@@ -54,6 +57,20 @@ export class SlotController {
         this._isIdleCallback = false;
         this._isTransitioning = false;
         this._isDestroyed = false;
+    }
+
+    /**
+     * 현재 슬롯 모드가 triple이고 외부(엔진) 상태가 프리로드 실행을 허용하는지 판별합니다.
+     * @private
+     * @returns {boolean}
+     */
+    _canSchedulePreload() {
+        if (this._isDestroyed || this.slotMode !== 'triple') return false;
+        try {
+            return Boolean(this.canPreload());
+        } catch (e) {
+            return false;
+        }
     }
 
     /**
@@ -81,9 +98,66 @@ export class SlotController {
             this._destroyFrame(this.nextFrame);
             this.prevFrame = null;
             this.nextFrame = null;
-        } else if (this.currentFrame && this.currentFrame.state === FrameState.READY) {
+        } else if (this.currentFrame && this.currentFrame.state === FrameState.READY && this._canSchedulePreload()) {
             this.scheduleAdjacentPreload();
         }
+    }
+
+    /**
+     * 엔진 절전 또는 일시정지 전환 시 프리로드 예약·진행 파이프라인을 즉시 중단하고,
+     * 대기 슬롯(prevFrame, nextFrame)을 완료 여부와 무관하게 전부 해제합니다.
+     * - currentFrame 및 승격 중인 _promotingFrame은 보존합니다.
+     * @returns {void}
+     */
+    pausePreload() {
+        if (this._isDestroyed) return;
+        this._cancelPreloadSchedule();
+
+        let clearedCount = 0;
+        if (this.prevFrame && this.prevFrame !== this._promotingFrame) {
+            this._destroyFrame(this.prevFrame);
+            this.prevFrame = null;
+            clearedCount++;
+        }
+        if (this.nextFrame && this.nextFrame !== this._promotingFrame) {
+            this._destroyFrame(this.nextFrame);
+            this.nextFrame = null;
+            clearedCount++;
+        }
+
+        this.logger?.trace?.({
+            scope: 'SlotController',
+            action: 'pausePreload',
+            caller: 'SlotController:pausePreload',
+            state: this.currentFrame?.state || 'IDLE',
+            delta: `slotMode=${this.slotMode}, clearedStandby=${clearedCount}`,
+            result: 'preload halted and standby slots disposed'
+        });
+    }
+
+    /**
+     * 절전 해제 후 현재 프레임이 준비(READY) 상태이고 프리로드가 허용되면 인접 슬롯 프리로드를 재개합니다.
+     * @returns {void}
+     */
+    resumePreload() {
+        if (this._isDestroyed) return;
+        if (!this.currentFrame || this.currentFrame.isDestroyed || this.currentFrame.state !== FrameState.READY) {
+            return;
+        }
+        if (!this._canSchedulePreload()) {
+            return;
+        }
+
+        this.logger?.trace?.({
+            scope: 'SlotController',
+            action: 'resumePreload',
+            caller: 'SlotController:resumePreload',
+            state: this.currentFrame.state,
+            delta: `slotMode=${this.slotMode}, current=${this.currentFrame.spineIndex}`,
+            result: 'scheduleAdjacentPreload'
+        });
+
+        this.scheduleAdjacentPreload();
     }
 
     /**
@@ -396,19 +470,19 @@ export class SlotController {
     }
 
     /**
-     * triple 모드일 때 현재 챕터의 앞/뒤 챕터를 유휴 시간에 미리 렌더링 대기시킵니다.
+     * triple 모드이고 엔진이 활성(미일시정지) 상태일 때 현재 챕터의 앞/뒤 챕터를 유휴 시간에 미리 렌더링 대기시킵니다.
      */
     scheduleAdjacentPreload() {
         if (this._isDestroyed || !this.currentFrame) return;
 
-        if (this.slotMode !== 'triple') {
+        if (!this._canSchedulePreload()) {
             this.logger?.trace?.({
                 scope: 'SlotController',
                 action: 'preloadSkip',
                 caller: 'SlotController:scheduleAdjacentPreload',
                 state: this.currentFrame.state,
                 delta: `slotMode=${this.slotMode}, current=${this.currentFrame.spineIndex}`,
-                result: 'skipped (single slot mode)'
+                result: this.slotMode !== 'triple' ? 'skipped (single slot mode)' : 'skipped (preload paused/suspended)'
             });
             return;
         }
@@ -423,7 +497,7 @@ export class SlotController {
             !this._isDestroyed &&
             token === this._sessionToken &&
             preloadToken === this._preloadToken &&
-            this.slotMode === 'triple'
+            this._canSchedulePreload()
         );
 
         const runPreload = async () => {
@@ -435,7 +509,7 @@ export class SlotController {
                     caller: 'SlotController:runPreload',
                     state: 'CANCELLED',
                     delta: `slotMode=${this.slotMode}, current=${currentIdx}`,
-                    result: 'stale token, slotMode changed, or destroyed'
+                    result: 'stale token, slotMode changed, suspended, or destroyed'
                 });
                 return;
             }

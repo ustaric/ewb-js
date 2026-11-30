@@ -65,7 +65,7 @@
 
 | 구분 | Export 심볼 | 제공 경로 / 역할 |
 | :--- | :--- | :--- |
-| **팩토리 & 코어** | `createEpubEngine`, `EwbEngine`, `EngineState` | `ewb-js/index.js` — 원라인 엔진 생성 및 상태 상수 (`IDLE`, `OPENING`, `READY`, `ACTIVE`, `DESTROYED`) |
+| **팩토리 & 코어** | `createEpubEngine`, `EwbEngine`, `EngineState` | `ewb-js/index.js` — 원라인 엔진 생성 및 상태 상수 (`IDLE`, `OPENING`, `READY`, `ACTIVE`, `SUSPENDED`, `DESTROYED`) |
 | **프레임 & 슬롯** | `ChapterFrame`, `FrameState`, `SlotController` | `ewb-js/index.js` — 독립 챕터 프레임(`IDLE`, `MOUNTING`, `RENDERING`, `READY`, `FAILED`, `DESTROYED`) 및 슬롯 제어 |
 | **플러그인 기반** | `HookBus`, `EngineContext` | `ewb-js/index.js` — 라이프사이클 중계소 및 Mod API 집합소 |
 | **파서 & 리소스** | `ZipReader`, `EpubParser`, `ResourceResolver` | `ewb-js/index.js` — ZIP 압축 해제, EPUB 2/3 OPF/Nav/NCX 파싱, Blob URL 리소스 치환 |
@@ -274,6 +274,8 @@
 * `engine.use(mod)` → `EwbEngine`: 함수형 `(ctx) => teardown?` 또는 객체형 `{ name, setup(ctx), teardown? }` 플러그인 장착 (비동기 `setup` 및 중복 설치 방지 지원)
 * `engine.unuse(modOrName)` → `boolean`: 장착된 플러그인 해제 및 `teardown` 실행
 * `engine.open(source, options)` → `Promise<Book | null>`: EPUB `File`/`Blob`/`ArrayBuffer`/`Uint8Array` 또는 파싱된 `Book` 열기 (`options`: `{ initialLocation = 0, autoMount = true }`). 동시 `open()` 경합이나 `destroy()`로 무효화된 호출은 자체 파싱본을 즉시 `dispose()`한 뒤 `null`을 반환합니다. 파싱/초기 마운트 중 예외 발생 시에는 자체 소유 `Book` 자원을 정리하고 엔진 상태를 `EngineState.IDLE`로 복구한 뒤 예외를 전파합니다.
+* `engine.suspend(options)` → `void`: 엔진을 `EngineState.SUSPENDED` 상태로 전환하고 진행 중이던 인접 프리로드(`SlotController.pausePreload()`)를 즉시 중단하며 대기 슬롯(`prevFrame`, `nextFrame`)을 완료 여부와 무관하게 전부 해제 (`options`: `{ caller = 'EwbEngine:suspend' }`). 활성 프레임(`currentFrame`)과 파싱된 `Book` 자원은 보존됩니다.
+* `engine.resume(options)` → `void`: `EngineState.SUSPENDED` 상태의 엔진을 `EngineState.ACTIVE`로 복귀시키고, 절전 중 컨테이너 크기가 변경된 경우 `relayout({ source: 'resume' })`로 보정한 뒤 인접 프리로드(`SlotController.resumePreload()`)를 재개 (`options`: `{ caller = 'EwbEngine:resume' }`)
 * `engine.on(eventName, listener)` → `() => void`: 표준 이벤트 구독 (구독 해제 함수 반환)
 * `engine.off(eventName, listener)` → `void`: 표준 이벤트 구독 해제
 * `engine.destroy()` → `void`: 모든 슬롯, Mod, 외부 생성 프레임, Blob URL, `ResizeObserver` 해제 및 상태 `DESTROYED` 전환
@@ -329,7 +331,7 @@
 | **훅 등록/해제** | `ctx.onHook(hookName, handler, { priority, once, name })` / `ctx.offHook(hookName, handler)` | `HookBus` 구독 등록(해제 함수 반환) 및 제거 |
 | **이벤트/모드 제어** | `ctx.onEvent(name, fn)` / `ctx.offEvent(name, fn)` / `ctx.unuse(modOrName)` | 엔진 이벤트 구독 및 특정 Mod 해제 |
 | **API 레지스트리** | `ctx.registerApi(ns, obj)` / `ctx.getApi(ns)` / `ctx.listApis()` | 플러그인 간 공용 인터페이스 등록 및 조회 |
-| **상태 조회** | `ctx.getState()` | 현재 `EngineState` 문자열 반환 (`IDLE`, `OPENING`, `READY`, `ACTIVE`, `DESTROYED`) |
+| **상태 조회** | `ctx.getState()` | 현재 `EngineState` 문자열 반환 (`IDLE`, `OPENING`, `READY`, `ACTIVE`, `SUSPENDED`, `DESTROYED`) |
 | **가시 라인 계측** | `ctx.getVisibleLines(opts)` / `ctx.getFirstVisibleLine(opts)` / `ctx.getLastVisibleLine(opts)` | 현재 활성 프레임의 텍스트 라인 수집 및 첫/끝 줄 반환 |
 | **스냅샷 조회** | `ctx.getLayoutSnapshot(frame, { forceCapture = false })` | 지정 프레임(기본: 현재 프레임)의 `{ initial, last }` 조판 스냅샷 복사본 반환 |
 | **순수 Baseline 측정** | `await ctx.measurePureBaseline(spineIndex, pureLayoutOptions)` | 훅/사용자CSS/테마 없이 순수 엔진 기준 프레임을 1회 백그라운드 실측 후 즉시 파기해 결과 반환 |
@@ -456,8 +458,8 @@
   * iframe 박스 스타일은 `_applyIframeBoxStyles()`에서 `transition: 'none'`으로 적용되며, `activate()`/`deactivate()`는 `zIndex`·`opacity`·`visibility`·`pointerEvents`·`aria-hidden`으로 전환합니다(`display: none` 미사용).
   * `scrolled` 모드에서는 `_bindNativeScrollListener()`가 네이티브 스크롤 중 하단 `clipPath` 마스킹을 O(1) 비용으로 해제하고 140ms 정착 후 `onNativeScrollEnd` 훅을 1회 발행합니다(프로그래매틱 스크롤 직후 120ms~450ms 동안은 중복 억제로 유령 `relocate` 방지).
 * `SlotController`:
-  * `setSlotMode('single' | 'triple')`, `cancelAllPending()`(진행 중 마운트·프리로드 및 슬롯 일괄 무효화/회수), `getCurrentFrame()`, `forEachFrame(callback)`, `mountChapter(spineIndex, initialPosition)`, `moveChapter('next' | 'prev', { initialPosition })`, `scheduleAdjacentPreload()`, `relayoutAll(layoutOptions, userCss, currentAnchorTarget)`, `destroy()`
-  * `_preloadToken` 분리, `_transitionToken` 락 세대 가드, `FrameState.FAILED` 프레임 재사용 차단 및 `_promotingFrame` 보호를 통해 `triple → single` 전환·연타·경계 훅 인터셉트 경합을 방어하며, `relayoutAll()` 시 마운트 진행 중인 대기 슬롯에도 최신 `userCss`·`layoutOptions`를 전달합니다.
+  * `setSlotMode('single' | 'triple')`, `pausePreload()`(절전 전환 시 프리로드 타이머·진행 파이프라인 중단 및 `_promotingFrame` 제외 `prevFrame`/`nextFrame` 대기 슬롯 일괄 해제), `resumePreload()`(재개 시 `READY` 상태 기준 인접 프리로드 재시작), `cancelAllPending()`(진행 중 마운트·프리로드 및 슬롯 일괄 무효화/회수), `getCurrentFrame()`, `forEachFrame(callback)`, `mountChapter(spineIndex, initialPosition)`, `moveChapter('next' | 'prev', { initialPosition })`, `scheduleAdjacentPreload()`, `relayoutAll(layoutOptions, userCss, currentAnchorTarget)`, `destroy()`
+  * `_preloadToken` 분리, `_transitionToken` 락 세대 가드, `FrameState.FAILED` 프레임 재사용 차단, `_promotingFrame` 보호 및 `canPreload` 상태 조건 검사를 통해 `triple → single` 전환·연타·절전·경계 훅 인터셉트 경합을 방어하며, `relayoutAll()` 시 마운트 진행 중인 대기 슬롯에도 최신 `userCss`·`layoutOptions`를 전달합니다.
 * `PaginatorLayout`:
   * `applyLayout(layoutOptions)`, `ensureEndSpacer()`, `getScrollElement()`, `getPaginationMetrics()`, `goToPage(pageIndex, behavior)`, `goToEnd()`, `nextPage(options)`, `prevPage(options)`, `scrollByPixels(deltaPx, behavior)`, `scrollToTarget(target, behavior)`, `destroy()`
   * `paginated` 모드에서는 미세 가로 오버플로우 허용 오차 및 DOM `domMaxScroll`(`scrollWidth - clientWidth`)을 `maxScrollPos`·`atEnd` 판정에 반영해 가로 오버플로우 데드락을 차단하고, `scrolled` 모드 `_measureActualContentBottom()` 및 `_hasUnreadContentBelow()`에서 텍스트·`img/svg/video/canvas` 외에 비텍스트 자립 요소(`hr`, `audio[controls]`, `iframe`, `object`, `embed`)까지 실측하여 말미 요소 잘림 및 조기 챕터 인계를 방지합니다.
@@ -509,6 +511,7 @@
 | **신규 API 추가** | 입력 출처(`source`) 전파 계약 · `onNativeScrollEnd` 훅 | 이동·스크롤·재조판 메서드에 `{ source }` 전달 시 `EwbEngine` 로그와 `relocate` / `onRelocate` payload에 `trigger`와 함께 `source` 제공 (`goToPage`/`scrollToTarget`/`scrollByPixels`/`scrollByLines`는 기존 `behavior` 문자열 2번째 인자와 `{ behavior, source }` 객체 및 3번째 인자 `extraOptions` 모두 수용), `scrolled` 네이티브 스크롤 정착 시 `onNativeScrollEnd` 발행 (`HookBus` 총 12대 훅) |
 | **신규 API 추가** | 부트스트랩 & 테마 & 계측 & CFI 유틸 API | `createEpubEngine({ mods })`, `autoResize` 옵션, `setTheme`/`getTheme`/`getThemeCss`, `getClippingMetrics`, `ctx.getLayoutSnapshot`, `ctx.measurePureBaseline`, `ctx.loadChapterHtml`, `ctx.getContainer`, `ctx.getState`, `ctx.unuse`, `ctx.listApis`, `compareCfiStart`/`isSameCfiStart` |
 | **신규 API 추가** | 원시 HTML 조회 · 단일 `setLayoutOptions` · `silentRelocate` | `engine.loadChapterHtml(idx, { resolved: false })`, `engine.loadChapterRawHtml(idx)`로 검색 등 비-Blob HTML 조회 지원, `setLayoutOptions({ ..., userCss })` 1회 `relayout()` 통합 반영, `scrollByPixels(..., { silentRelocate: true })`로 연속 자동 스크롤 부하 절감 |
+| **신규 API 추가** | 엔진 절전(`SUSPENDED`) & 프리로드 중단·재개 계약 | `EngineState.SUSPENDED`, `EwbEngine.suspend()` / `resume()`, `SlotController.pausePreload()` / `resumePreload()` 및 `canPreload` 상태 결속 추가 (절전 전환 시 프리로드 중단 및 `prevFrame`/`nextFrame` 대기 슬롯 일괄 해제) |
 | **신규 API 추가** | `EpubParser` / `ResourceResolver` 호환·보안 확장 옵션 & 통계 | `EpubParser({ resolverFactory, resolverOptions })` 및 `_checkDrmProtection`의 `MALFORMED_ENCRYPTION_XML` 코드 분리, `ResourceResolver({ blockExternalUrls, handleMissingResources, onUnresolvedResource })` 및 `resolveDocumentResources` 반환 필드(`blockedExternalCount`, `missingResourceCount`, `<style>`·`[style]` 합산 포함) 추가 |
 | **신규 API 추가 / 보강** | 슬롯·프레임·조판·CFI·XHTML 안정화 | `ChapterFrame`의 XHTML `parsererror` 1회 `text/html` 자가 폴백·`_loadIframeUrl` `abort` 해제·`waitTwoFrames` 120ms 상한·지연 이미지 Spacer 재동기화, `PaginatorLayout`의 `paginated` 가로 오버플로우 `domMaxScroll` 데드락 차단, `ViewportSnap` 2단 최소폭 일치 및 서로게이트 보호, `SlotController` `_transitionToken`·`onBoundaryReached` `null` 계약 정리, `CfiCodec` `[;s=b]`/`[pre,post]`·Element 경계 정규화, `EwbEngine` `open()` 실패 복구·`fraction` 끝점 `1`·`CSS.escape`·`getThemeCss()` 보강 |
 | **동작/권장 전환** | `setUserCss()` 내 색상 지정 ➔ `setTheme()` 분리 | 기존에는 `userCss`에 배경/글자색을 함께 넣었으나, `setTheme()`로 색상을 분리하면 폰트·문단 설정을 유지한 채 재조판 없이 0ms 테마 전환 가능 |
