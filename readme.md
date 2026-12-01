@@ -8,11 +8,11 @@
 
 ## 주요 특징
 
-- **독립 iframe 격리 렌더링 (`ChapterFrame`)**: 각 챕터(Spine)를 독립 iframe으로 마운트해 챕터 간 CSS 오염을 막고 표준 EPUB CFI 무결성을 유지합니다. 프롤로그/루트 `<html>` 태그 기반 XHTML 판별과 `parsererror` 감지 시 `text/html` 1회 자가 폴백, `abort` 시 대기 중 로드의 즉시 해제, 백그라운드 탭 `requestAnimationFrame` 타임아웃 상한 및 지연 이미지 `Spacer` 재동기화를 내장합니다.
+- **독립 iframe 격리 렌더링 (`ChapterFrame`)**: 각 챕터(Spine)를 독립 iframe으로 마운트해 챕터 간 CSS 오염을 막고 표준 EPUB CFI 무결성을 유지합니다. 프롤로그/루트 `<html>` 태그 기반 XHTML 판별과 `parsererror` 감지 시 `text/html` 1회 자가 폴백, `abort` 시 대기 중 로드의 즉시 해제, 백그라운드 탭 `requestAnimationFrame` 타임아웃 상한 및 지연 이미지 `Spacer`/스냅 맵 재동기화를 내장합니다.
 - **단일 / 트리플 슬롯 전환 & 경합 방어 (`SlotController`)**: `slotMode: 'triple'`(현재 ± 1 챕터 유휴 사전 조판으로 0ms 전환)과 경량 `'single'` 모드를 생성자나 런타임에서 자유롭게 전환할 수 있으며, 프리로드 실패 프레임 즉시 회수·`FAILED` 프레임 재사용 차단·승격 중 프레임 보호·`_transitionToken` 기반 동시 전환 락 방어·마운트 중 대기 슬롯 설정 동기화를 내장합니다. 또한 `EwbEngine.suspend()` / `resume()`(`EngineState.SUSPENDED`)과 연동되어 절전 전환 시 프리로드 파이프라인을 즉시 중단하고 대기 슬롯(`prevFrame`, `nextFrame`)을 일괄 해제하며 재개 시 복원합니다.
 - **짝수 베이스라인 조판 & 한 줄 스냅 (`ViewportSnap`, `PaginatorLayout`)**:
   - `paginated` 모드: 1단/2단(`auto`, `single`, `double`) CSS Multi-column 조판(2단 물리 최소폭 `240 + gap` 미달 시 1단 자동 일치), 2단 마지막 페이지 홀수 컬럼 여백 보정 및 미세 가로 오버플로우 허용·DOM 최대 스크롤 한계(`domMaxScroll`) 기반 `atEnd` 데드락 방지
-  - `scrolled` 모드: 가용 높이 기반 정수 줄 높이 스냅, 상단 소형 빈 줄 스킵(`skipLeadingBlankLines`), 하단 걸침 줄 `clip-path` 마스킹, 텍스트 및 비텍스트 말미 요소(`hr`, `audio[controls]`, `iframe`, `object`, `embed`) 실측 기반 정수배 End Spacer 마감, 네이티브 스크롤 140ms 정착 동기화(`onNativeScrollEnd`), UTF-16 서로게이트 경계 보호 및 `display: contents` 래퍼 라인 수집 지원
+  - `scrolled` 모드: 가용 높이 기반 정수 줄 높이 스냅, 상단 소형 빈 줄 스킵(`skipLeadingBlankLines`), 하단 걸침 줄 `clip-path` 마스킹(이미지 상단 화면 하단 마스킹 및 표 셀 등 반 줄 어긋난 교차 줄 최하단 5줄 이내 동시 마스킹·위쪽 온전한 줄 보호 포함), 이미지 포함 챕터 마운트/프리로드 시 사전 페이지 경계 맵(`mediaSnapMap`, 기본 `true`) 산출로 이미지 2페이지 걸침 연속 흐름을 허용하면서 상·하단 글자 잘림 차단 및 대칭 `prev/next` 스냅, `prevPage` 시 상단 이미지 구간 `topOffset` 오차 방어, 텍스트 및 비텍스트 말미 요소(`hr`, `audio[controls]`, `iframe`, `object`, `embed`) 실측 기반 정수배 End Spacer 마감, 네이티브 스크롤 140ms 정착 동기화(`onNativeScrollEnd`), UTF-16 서로게이트 경계 보호 및 `display: contents` 래퍼 라인 수집 지원
 - **스타일·테마 3계층 분리**: 코어 레이아웃(`#ewb-core-layout-style`), 사용자 타이포그래피(`#ewb-user-style`), 색상 테마(`#ewb-theme-style`)가 분리되어 `setTheme()` 호출 시 재조판 없이 0ms 색상 전환이 가능합니다. `getThemeCss()`는 테이블·코드·루비 등 폭넓은 인라인 요소 색상 상속과 블록 배경 투명화를 제공하며 `.tts-reading-highlight` 및 `.ewb-recovery-placeholder` 배경은 보호합니다.
 - **입력 출처(`source`) 전파 계약**: 이동·스크롤·재조판 API가 선택적 `source` 식별자(`'keyboard'`, `'mouseWheel'`, `'touchTap'`, `'touchScroll'`, `'nativeTouch'`, `'gamepad'`, `'autoScroll'`, `'tts'` 등)를 수용해 엔진 추적 로그와 `relocate` / `onRelocate` payload에 `trigger` + `source`를 일관 전달합니다. `scrollByPixels()`는 고빈도 연속 스크롤 부하를 줄이기 위한 선택적 `silentRelocate` 옵션도 지원합니다.
 - **Mod/Plugin 확장 아키텍처 (`HookBus`, `EngineContext`)**: 12개 라이프사이클 훅(`priority` 정렬 및 인터셉트 지원), `registerApi()` / `getApi()` 공용 API 레지스트리 및 순수 기준 비교 계측(`getLayoutSnapshot()`, `measurePureBaseline()`)을 제공합니다.
@@ -141,6 +141,7 @@
 - `pageSpread` (`'auto' | 'single' | 'double'`, 기본값 `'auto'`): 가로 화면 다단 열 수 (`auto`는 600px 이상 가로화면에서 2단)
 - `transition` (`'instant' | 'smooth'`, 기본값 `'instant'`): 페이지 이동 스크롤 방식
 - `skipLeadingBlankLines` (`boolean`, 기본값 `false`): `scrolled` 모드 페이지 이동 시 상단 소형 빈 줄(2.5줄 이하) 자동 스킵 여부
+- `mediaSnapMap` (`boolean`, 기본값 `true`): `scrolled` 모드에서 이미지 포함 챕터 마운트/프리로드 완료 시 사전 페이지 경계 스냅 맵(`buildScrolledSnapMap`) 계산 활성 여부 (`false` 지정 시 기존 동적 스냅 경로 사용)
 - `autoResize` (`boolean`, 기본값 `true`): 컨테이너 `ResizeObserver`의 150ms 디바운스 자동 `relayout()` 활성 여부 (외부 뷰포트 관리자를 사용할 때는 `false`로 설정 가능)
 - `fontSize` (`number`, 기본값 `16`): 기본 글자 크기 (`px`)
 - `lineHeight` (`number`, 기본값 `1.4`): 기본 줄간격 배수
@@ -222,10 +223,12 @@
     // 검색 등 리소스 치환이 불필요한 경우 원시 HTML 직접 로드
     const rawHtml = await engine.loadChapterRawHtml(0);
 
-    // 현재 위치, 뷰포트 메트릭스, 잘림 실측치 조회
+    // 현재 위치, 뷰포트 메트릭스, 잘림 실측치, 미디어 포함 여부 및 scrolled 스냅 맵 조회
     const loc = engine.getCurrentLocation();
     const metrics = engine.getViewportMetrics();
     const clip = engine.getClippingMetrics();
+    const hasMedia = engine.hasChapterMedia();
+    const snapMap = engine.getScrolledSnapMap();
 
     // 절전(SUSPENDED) 전환 시 인접 프리로드 중단·대기 슬롯 해제 및 복귀 재개
     engine.suspend();

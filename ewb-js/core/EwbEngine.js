@@ -4,6 +4,7 @@
  * - 🎨 [테마 API 분리] setTheme / getTheme로 userCss(폰트/문단)를 유지한 채 배경색·글자색·링크색 0ms 즉시 전환
  * - 🪟 [슬롯 통합] SlotController를 통해 single / triple 슬롯 모드 및 0ms 챕터 전환 기본 제공
  * - 💤 [절전/재개 계약] suspend() / resume()으로 EngineState.SUSPENDED 전환 시 인접 프리로드 중단·대기 슬롯 해제 및 복귀 재개
+ * - 🖼️ [이미지 스냅 맵 제어] mediaSnapMap(기본 true) 옵션 및 hasChapterMedia/getScrolledSnapMap 공개 API로 이미지 포함 챕터만 선택적 사전 계산 제어
  * - 📐 [한 줄 스냅 & 부드러운 스크롤] ViewportSnap + PaginatorLayout 기반으로 가로/세로/애니메이션 제어
  * - 📱 [네이티브 스크롤 정착 동기화] scrolled 모드 네이티브 스크롤 정착 시 1회 relocate 발행
  * - 🧭 [입력 출처(source) 계약] trigger(동작) + source(입력 장치/호출자)를 엔진 로그 및 relocate 이벤트에 일관 전달
@@ -41,6 +42,7 @@ export class EwbEngine {
      * @param {'auto'|'single'|'double'} [options.pageSpread='auto'] - 가로 다단 설정
      * @param {'instant'|'smooth'} [options.transition='instant'] - 페이지 전환 방식
      * @param {boolean} [options.skipLeadingBlankLines=false] - scrolled 모드 페이지 이동 시 상단 소형 빈 줄 스킵 여부
+     * @param {boolean} [options.mediaSnapMap=true] - scrolled 모드 이미지 포함 챕터 사전 스냅 맵 계산 활성 여부
      * @param {boolean} [options.autoResize=true] - 컨테이너 ResizeObserver 자동 relayout 활성 여부 (외부 뷰포트 제어 시 false)
      * @param {number} [options.fontSize=16] - 기본 글자 크기 (px)
      * @param {number} [options.lineHeight=1.4] - 기본 줄간격 배수
@@ -75,6 +77,7 @@ export class EwbEngine {
             pageSpread: options.pageSpread || 'auto',
             transition: options.transition === 'smooth' ? 'smooth' : 'instant',
             skipLeadingBlankLines: Boolean(options.skipLeadingBlankLines),
+            mediaSnapMap: options.mediaSnapMap !== false,
             fontSize: Number(options.fontSize || 16),
             lineHeight: Number(options.lineHeight || 1.4),
             marginTop: Number(options.margins?.top ?? options.marginTop ?? 40),
@@ -103,6 +106,8 @@ export class EwbEngine {
         /** @type {Object|null} 파싱된 Book 객체 */
         this.book = null;
         this._ownsBookResources = false;
+        /** @type {Map<number, boolean>} 마운트/프리로드로 확인된 챕터별 이미지 포함 여부 캐시 */
+        this._chapterMediaCache = new Map();
         /** @type {Array<{ name: string, modRef: Function|Object, teardown: Function|null }>} */
         this._installedMods = [];
         /** @type {Set<Object>} 외부 모드가 생성한 독립 ChapterFrame 추적 목록 */
@@ -143,13 +148,13 @@ export class EwbEngine {
             action: 'init',
             caller: 'new EwbEngine',
             state: this.state,
-            delta: `${this._lastObservedSize.width}x${this._lastObservedSize.height}px, margins(T:${this.layoutOptions.marginTop} B:${this.layoutOptions.marginBottom} L:${this.layoutOptions.marginLeft} R:${this.layoutOptions.marginRight}), autoResize=${this._autoResize}`,
+            delta: `${this._lastObservedSize.width}x${this._lastObservedSize.height}px, margins(T:${this.layoutOptions.marginTop} B:${this.layoutOptions.marginBottom} L:${this.layoutOptions.marginLeft} R:${this.layoutOptions.marginRight}), autoResize=${this._autoResize}, mediaSnapMap=${this.layoutOptions.mediaSnapMap}`,
             result: `slotMode=${this.slots.slotMode}, flow=${this.layoutOptions.flow}`
         });
     }
 
     /**
-     * 코어 기본 내부 앵커 링크 처리, 신규 프레임 테마 주입, 네이티브 스크롤 정착 동기화 및 외부 프레임 소독 훅을 등록합니다.
+     * 코어 기본 내부 앵커 링크 처리, 신규 프레임 테마 주입, 네이티브 스크롤 정착 동기화, 미디어 캐시 및 외부 프레임 소독 훅을 등록합니다.
      * @returns {void}
      * @private
      */
@@ -159,6 +164,13 @@ export class EwbEngine {
                 payload.frame.setThemeStyle(this.getThemeCss());
             }
         }, { priority: 999, name: 'ewb-default-theme-injector' });
+
+        this.hookBus.on('onFrameReady', (payload) => {
+            if (this._isDestroyed || !payload?.frame || payload.frame.isBaseline) return;
+            if (typeof payload.frame.hasMedia === 'function') {
+                this._chapterMediaCache.set(Number(payload.spineIndex), Boolean(payload.frame.hasMedia()));
+            }
+        }, { priority: 999, name: 'ewb-media-cache-tracker' });
 
         this.hookBus.on('onLinkClick', (payload) => {
             if (!payload || payload.isExternal || !payload.href) return;
@@ -353,6 +365,9 @@ export class EwbEngine {
         if (normalized.skipLeadingBlankLines !== undefined) {
             normalized.skipLeadingBlankLines = Boolean(normalized.skipLeadingBlankLines);
         }
+        if (normalized.mediaSnapMap !== undefined) {
+            normalized.mediaSnapMap = Boolean(normalized.mediaSnapMap);
+        }
         return normalized;
     }
 
@@ -535,6 +550,7 @@ export class EwbEngine {
 
         const token = ++this._openToken;
         this._setState(EngineState.OPENING);
+        this._chapterMediaCache.clear();
 
         // 이전 슬롯·프리로드 예약 및 책 자원 정리 (외부 공유 Book이 아닌 자체 소유분만)
         if (typeof this.slots.cancelAllPending === 'function') {
@@ -596,6 +612,7 @@ export class EwbEngine {
             return this.book;
         } catch (err) {
             if (!this._isDestroyed && token === this._openToken) {
+                this._chapterMediaCache.clear();
                 this.slots?.cancelAllPending?.();
                 if (ownsParsed && typeof parsedBook?.dispose === 'function') {
                     try { parsedBook.dispose(); } catch (e) {}
@@ -1019,8 +1036,8 @@ export class EwbEngine {
     }
 
     /**
-     * 레이아웃/타이포그래피/여백(및 선택적 userCss) 옵션을 갱신하고 읽던 줄 위치를 유지한 채 1회 재조판합니다.
-     * @param {Object} [partialOptions={}] - margins 객체, userCss 또는 개별 옵션 지원
+     * 레이아웃/타이포그래피/여백(및 선택적 userCss/mediaSnapMap) 옵션을 갱신하고 읽던 줄 위치를 유지한 채 1회 재조판합니다.
+     * @param {Object} [partialOptions={}] - margins 객체, userCss, mediaSnapMap 또는 개별 옵션 지원
      */
     setLayoutOptions(partialOptions = {}) {
         if (this._isDestroyed) return;
@@ -1309,6 +1326,47 @@ export class EwbEngine {
     getViewportMetrics() { return this.slots.getCurrentFrame()?.paginator?.metrics || this._getEffectiveLayoutOptions(); }
 
     /**
+     * 지정 챕터에 유효 이미지/미디어가 포함되어 있는지 반환합니다.
+     * - 마운트/프리로드 완료된 챕터의 DOM 감지 결과(및 세션 캐시)를 반환하며, 미확인 원거리 챕터는 null을 반환합니다.
+     * @param {number} [spineIndex] - 챕터 인덱스 (생략 시 현재 활성 챕터)
+     * @returns {boolean|null}
+     */
+    hasChapterMedia(spineIndex = this.slots.getCurrentFrame()?.spineIndex) {
+        if (this._isDestroyed || spineIndex === undefined || spineIndex === null) return null;
+        const targetIdx = Number(spineIndex);
+        if (!Number.isFinite(targetIdx)) return null;
+
+        const frames = this.getFrames();
+        const matchedFrame = [frames.current, frames.next, frames.prev].find(
+            (f) => f && !f.isDestroyed && f.spineIndex === targetIdx && f.paginator
+        );
+        if (matchedFrame && typeof matchedFrame.hasMedia === 'function') {
+            const hasMedia = Boolean(matchedFrame.hasMedia());
+            this._chapterMediaCache.set(targetIdx, hasMedia);
+            return hasMedia;
+        }
+        return this._chapterMediaCache.has(targetIdx) ? this._chapterMediaCache.get(targetIdx) : null;
+    }
+
+    /**
+     * 지정 챕터의 사전 계산된 scrolled 페이지 스냅 맵 복사본을 반환합니다.
+     * - mediaSnapMap 비활성, paginated 모드, 순수 텍스트 챕터 또는 미마운트 챕터는 null을 반환합니다.
+     * @param {number} [spineIndex] - 챕터 인덱스 (생략 시 현재 활성 챕터)
+     * @returns {Array<{ pageIndex: number, top: number, clipHeight: number }>|null}
+     */
+    getScrolledSnapMap(spineIndex = this.slots.getCurrentFrame()?.spineIndex) {
+        if (this._isDestroyed || spineIndex === undefined || spineIndex === null) return null;
+        const targetIdx = Number(spineIndex);
+        if (!Number.isFinite(targetIdx)) return null;
+
+        const frames = this.getFrames();
+        const matchedFrame = [frames.current, frames.next, frames.prev].find(
+            (f) => f && !f.isDestroyed && f.spineIndex === targetIdx
+        );
+        return matchedFrame?.getScrolledSnapMap?.() || null;
+    }
+
+    /**
      * 현재 화면의 상·하단 경계 텍스트 잘림 실측치, 가시 줄 수, 문단 수 및 마스킹 상태를 반환합니다.
      * @returns {Object|null}
      */
@@ -1408,6 +1466,7 @@ export class EwbEngine {
         this._isDestroyed = true;
         this._isSuspended = false;
         this._openToken++;
+        this._chapterMediaCache.clear();
 
         if (this._resizeTimer) {
             clearTimeout(this._resizeTimer);

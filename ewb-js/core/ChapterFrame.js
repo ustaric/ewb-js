@@ -7,7 +7,7 @@
  * - 📱 [네이티브 스크롤 중계] scrolled 모드 시 iframe 네이티브 스크롤 허용 및 정착(140ms) 후 1회 onNativeScrollEnd 발행
  * - 🔬 [순수 조판 추적] 1차(폰트·정착 전) ➔ 최종 조판·relayout 스냅샷 비교 및 활성/프리로드 그룹 분리 출력
  * - 📐 [스냅샷 관측 API] getLayoutSnapshot()으로 ewb 로거 OFF 상태에서도 현재 조판 스냅샷 읽기 전용 제공
- * - 🔬 [잘림·문단 계측 & 하단 마스킹] getClippingMetrics() 및 scrolled 모드 하단 걸침 줄 clip-path 보정 제공
+ * - 🔬 [잘림·문단 계측 & 하단 마스킹] getClippingMetrics() 및 scrolled 스냅 맵 O(1) / 최하단 5줄 이내 교차 줄 clip-path 보정 제공
  * - 🔗 [내부 앵커 중계] 문서 내 <a href>/<area href> 클릭 시 onLinkClick 훅 발행으로 커스텀/기본 내비게이션 연동
  * - 🛡️ [CFI 무결성 보존] 각 챕터가 독립 iframe Document를 유지해 DOM 트리가 합쳐지지 않음
  * - 🧹 [100% 자원 회수] destroy() 시 onFrameDestroy 알림 후 Blob URL, AbortController, PaginatorLayout, iframe 일괄 정리
@@ -20,7 +20,8 @@ import {
     calculateLayoutMetrics,
     collectVisibleTextLines,
     getFirstVisibleLine,
-    getLastVisibleLine
+    getLastVisibleLine,
+    resolveNonCrossingCutY
 } from '../layout/ViewportSnap.js';
 import {
     captureLayoutSnapshot,
@@ -40,6 +41,7 @@ export const FrameState = {
 const USER_STYLE_ID = 'ewb-user-style';
 const THEME_STYLE_ID = 'ewb-theme-style';
 const NATIVE_SCROLL_SETTLE_MS = 140;
+const MAX_BOTTOM_MASK_LINES = 5;
 
 /**
  * 지정된 시간(ms) 후 무조건 resolve되는 안전 타임아웃 프로미스
@@ -283,7 +285,7 @@ export class ChapterFrame {
             await this._waitForFontsAndImages(token);
             if (!this._isValidMount(token)) return this;
 
-            // 7. 페인트 안정화 후 최신 레이아웃 옵션으로 박스·Spacer·페이지 수 최종 재확정
+            // 7. 페인트 안정화 후 최신 레이아웃 옵션으로 박스·Spacer·스냅 맵·페이지 수 최종 재확정
             await waitTwoFrames(this.iframe.contentWindow || window);
             if (!this._isValidMount(token)) return this;
 
@@ -314,7 +316,7 @@ export class ChapterFrame {
                     action: 'frameReady',
                     caller: 'ChapterFrame:mount',
                     state: this.state,
-                    delta: `spine=${this.spineIndex}, pages=${finalLayout.totalPages}`,
+                    delta: `spine=${this.spineIndex}, pages=${finalLayout.totalPages}, hasMedia=${this.hasMedia()}`,
                     result: `active=${this.isActive}, initPos=${initialPosition}`
                 });
             }
@@ -603,7 +605,7 @@ export class ChapterFrame {
 
     /**
      * 문서 내 웹폰트 및 이미지 디코딩 완료를 유한 시간 내에 대기하고,
-     * 타임아웃 이후 늦게 완료되는 이미지에 대해서는 끝 여백(Spacer)을 60ms 디바운스로 재동기화합니다.
+     * 타임아웃 이후 늦게 완료되는 이미지에 대해서는 스냅 맵과 끝 여백(Spacer)을 60ms 디바운스로 재동기화합니다.
      * @private
      */
     async _waitForFontsAndImages(token) {
@@ -642,7 +644,11 @@ export class ChapterFrame {
                             if (this.isDestroyed || this.state !== FrameState.READY || !this.paginator || !this.doc?.body?.isConnected) {
                                 return;
                             }
-                            this.paginator.ensureEndSpacer();
+                            if (this.paginator.flow === 'scrolled' && typeof this.paginator.refreshScrolledSnapMap === 'function') {
+                                this.paginator.refreshScrolledSnapMap();
+                            } else {
+                                this.paginator.ensureEndSpacer();
+                            }
                             this.syncViewportClipMask({ enabled: true });
                         }, 60);
                     };
@@ -730,8 +736,30 @@ export class ChapterFrame {
     }
 
     /**
+     * 지정 Y좌표(limitY) 위쪽 뷰포트 영역에 실제 렌더링된 미디어가 있는지 확인합니다.
+     * @param {number} limitY - 하단 걸침 텍스트 시작 Y (px)
+     * @returns {boolean}
+     * @private
+     */
+    _hasVisibleMediaAbove(limitY) {
+        if (!this.doc?.body || limitY <= 1) return false;
+        const mediaList = this.doc.body.querySelectorAll('img, svg, video, canvas, iframe, object, embed');
+        for (const el of mediaList) {
+            if (el.closest?.('[data-ewb-end-spacer="true"], [data-ewb-img-lead-spacer="true"]')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width > 1 && r.height > 1 && r.bottom > 1 && r.top < limitY - 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * scrolled 모드 페이지 정지 시 하단 경계에 반쯤 걸친 줄을 시각적으로 가립니다.
-     * - paginated 모드, 걸침 줄 없음, 자유 픽셀 스크롤 또는 smooth 애니메이션 중에는 즉시 해제됩니다.
+     * - 스냅 맵 일치 시 O(1)로 사전 계산된 clipHeight를 즉시 적용합니다.
+     * - 폴백 경로(이미지 없는 챕터 및 자유 스크롤 복귀)에서도 표 셀 등 반 줄 어긋난 교차 줄을 최하단 5줄 이내에서 함께 마스킹합니다.
+     * - 이미지 포함 화면에서 온전한 텍스트 줄이 0개이고 하단에 글자가 걸린 경우에도 마스킹을 유지합니다.
+     * - paginated 모드, 자유 픽셀 스크롤 또는 smooth 애니메이션 중에는 즉시 해제됩니다.
      * @param {Object} [options={}]
      * @param {boolean} [options.enabled=true] - 마스킹 활성 여부
      * @returns {number} 적용된 하단 마스킹 높이(px)
@@ -749,20 +777,78 @@ export class ChapterFrame {
         }
 
         const pageH = this.paginator.metrics.pageHeight;
+        const lineH = Math.max(12, Number(this.paginator.metrics.exactLineHeightPx || 24));
+        const minAllowedCutY = Math.max(lineH, pageH - (lineH * MAX_BOTTOM_MASK_LINES));
+
+        const matchedSnap = this.paginator.getMatchedSnapPage?.();
+        if (matchedSnap?.page) {
+            const clipBottomPx = Math.max(0, Math.min(pageH - 12, Math.ceil(pageH - matchedSnap.page.clipHeight)));
+            this._maskedBottomPx = clipBottomPx;
+            this.iframe.style.clipPath = clipBottomPx > 0
+                ? `inset(0px 0px ${clipBottomPx}px 0px)`
+                : 'none';
+            return clipBottomPx;
+        }
+
         const lines = this.getVisibleLines({ resolveLineText: false });
         const bottomClipped = lines.filter((l) => l.bottomCutPx > 0.5 && l.top > 0);
         const fullyVisible = lines.filter((l) => l.isFullyVisible);
 
-        if (bottomClipped.length === 0 || fullyVisible.length === 0) {
+        if (bottomClipped.length === 0) {
             this._maskedBottomPx = 0;
             this.iframe.style.clipPath = 'none';
             return 0;
         }
 
-        const lastFullLine = fullyVisible[fullyVisible.length - 1];
         const firstBottomClipped = bottomClipped[0];
-        const safeCutY = Math.max(0, Math.min(firstBottomClipped.top - 0.5, lastFullLine.bottom + 1));
-        const clipBottomPx = Math.max(0, Math.min(pageH - 12, Math.ceil(pageH - safeCutY)));
+
+        if (fullyVisible.length === 0) {
+            const hasMediaAbove = Boolean(
+                this.paginator.hasMedia?.() &&
+                firstBottomClipped.top >= 12 &&
+                this._hasVisibleMediaAbove(firstBottomClipped.top)
+            );
+            if (!hasMediaAbove) {
+                this._maskedBottomPx = 0;
+                this.iframe.style.clipPath = 'none';
+                return 0;
+            }
+            const resolvedCutY = resolveNonCrossingCutY(
+                lines,
+                firstBottomClipped.top,
+                minAllowedCutY,
+                (l) => l.top,
+                (l) => l.bottom
+            );
+            const safeCutY = Math.max(0, resolvedCutY - 0.5);
+            const clipBottomPx = Math.max(0, Math.min(pageH - 12, Math.ceil(pageH - safeCutY)));
+            this._maskedBottomPx = clipBottomPx;
+            this.iframe.style.clipPath = clipBottomPx > 0
+                ? `inset(0px 0px ${clipBottomPx}px 0px)`
+                : 'none';
+            return clipBottomPx;
+        }
+
+        const lastFullLine = fullyVisible[fullyVisible.length - 1];
+        const rawCutY = Math.max(0, Math.min(firstBottomClipped.top, lastFullLine.bottom + 1));
+        const resolvedCutY = resolveNonCrossingCutY(
+            lines,
+            rawCutY,
+            minAllowedCutY,
+            (l) => l.top,
+            (l) => l.bottom
+        );
+
+        let prevBottom = 0;
+        for (const l of lines) {
+            if (l.top < resolvedCutY - 0.1 && l.bottom <= resolvedCutY + 0.5 && l.bottom > prevBottom) {
+                prevBottom = l.bottom;
+            }
+        }
+
+        const idealMaskBottom = Math.ceil(pageH - Math.max(0, resolvedCutY - 0.2));
+        const maxSafeMask = prevBottom > 0 ? Math.max(0, Math.floor(pageH - prevBottom)) : idealMaskBottom;
+        const clipBottomPx = Math.max(0, Math.min(pageH - 12, Math.min(idealMaskBottom, maxSafeMask)));
 
         this._maskedBottomPx = clipBottomPx;
         this.iframe.style.clipPath = clipBottomPx > 0
@@ -773,6 +859,7 @@ export class ChapterFrame {
 
     /**
      * 현재 프레임의 상·하단 경계 텍스트 잘림 실측치, 가시 줄 수, 문단 수 및 마스킹 적용 상태를 반환합니다.
+     * - visibleBottomCutPx는 pageHeight 초과 줄뿐만 아니라 실제 clip-path 마스킹 경계(effectiveBottom)에 걸린 모든 줄을 검사합니다.
      * @returns {{
      *   topCutPx: number,
      *   rawBottomCutPx: number,
@@ -829,7 +916,7 @@ export class ChapterFrame {
 
         const maskedBottomPx = this._maskedBottomPx || 0;
         const effectiveBottom = m.pageHeight - maskedBottomPx;
-        const visibleBottomCutPx = bottomClipped.reduce((maxCut, l) => {
+        const visibleBottomCutPx = lines.reduce((maxCut, l) => {
             if (l.top < effectiveBottom - 0.1 && l.bottom > effectiveBottom + 0.5) {
                 return Math.max(maxCut, Number((l.bottom - effectiveBottom).toFixed(3)));
             }
@@ -955,6 +1042,22 @@ export class ChapterFrame {
      */
     ready() {
         return this._readyPromise || Promise.resolve(this);
+    }
+
+    /**
+     * 현재 챕터 프레임의 유효 이미지/미디어 포함 여부를 반환합니다.
+     * @returns {boolean}
+     */
+    hasMedia() {
+        return Boolean(this.paginator?.hasMedia?.());
+    }
+
+    /**
+     * 현재 프레임의 사전 계산된 scrolled 스냅 맵 복사본을 반환합니다. (미사용 시 null)
+     * @returns {Array<{ pageIndex: number, top: number, clipHeight: number }>|null}
+     */
+    getScrolledSnapMap() {
+        return this.paginator?.getScrolledSnapMap?.() || null;
     }
 
     /** @returns {{ currentPage: number, totalPages: number, stepSize: number, scrollPos: number, maxScrollPos: number, atStart: boolean, atEnd: boolean }} */

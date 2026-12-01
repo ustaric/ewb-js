@@ -4,6 +4,7 @@
  * - 🧩 [API 레지스트리] registerApi / getApi로 추후 기능 확장 시 공식 API를 안전하게 추가·공유
  * - 🎨 [테마 & 컨테이너 개방] setTheme/getTheme 및 getContainer() 제공으로 외부 테마/HUD 모드 구현 지원
  * - 🔬 [순수 관측·비교 API] getLayoutSnapshot() 및 measurePureBaseline() 제공으로 코어 조판 비간섭 비교 계측 지원
+ * - 🖼️ [이미지 스냅 맵 조회] hasChapterMedia() 및 getScrolledSnapMap() 제공으로 이미지 포함 챕터 사전 계산 여부 관측
  * - 📐 [개방형 좌표/프레임/CFI/잘림 계측] 가시 라인 측정, 잘림 실측, 검색, CFI 코덱, 슬롯 순회 및 추적형 ChapterFrame 팩토리 개방
  * 파일 경로: web/ewb-js/core/EngineContext.js
  * @module ewb-js/core/EngineContext
@@ -111,6 +112,26 @@ export class EngineContext {
     getToc() { return this._engine?.getToc?.() || []; }
     getSections() { return this._engine?.getSections?.() || []; }
     getCurrentLocation() { return this._engine?.getCurrentLocation?.() || null; }
+
+    /**
+     * 지정 챕터에 유효 이미지/미디어가 포함되어 있는지 반환합니다.
+     * - 마운트/프리로드로 확인되지 않은 원거리 챕터는 null을 반환합니다.
+     * @param {number} [spineIndex] - 챕터 인덱스 (생략 시 현재 활성 챕터)
+     * @returns {boolean|null}
+     */
+    hasChapterMedia(spineIndex) {
+        const val = this._engine?.hasChapterMedia?.(spineIndex);
+        return val === undefined ? null : val;
+    }
+
+    /**
+     * 지정 챕터의 사전 계산된 scrolled 페이지 스냅 맵 복사본을 반환합니다.
+     * @param {number} [spineIndex] - 챕터 인덱스 (생략 시 현재 활성 챕터)
+     * @returns {Array<{ pageIndex: number, top: number, clipHeight: number }>|null}
+     */
+    getScrolledSnapMap(spineIndex) {
+        return this._engine?.getScrolledSnapMap?.(spineIndex) || null;
+    }
 
     /**
      * 지정한 챕터(spineIndex)의 리소스 해석 완료 HTML 문자열을 로드합니다.

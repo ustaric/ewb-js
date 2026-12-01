@@ -2,6 +2,7 @@
  * 📐 HTML5 표준 다단(CSS Multi-column) & 세로 페이지 스냅 조판 레이아웃 엔진 (PaginatorLayout)
  * - 📖 [가로/세로 통합] paginated(가로 다단) 및 scrolled(세로 페이지/부드러운 스크롤) 단일 코어 지원
  * - 📏 [정수배 Spacer 마감] 세로 끝 여백 실측 보정(실제 본문 끝 좌표 검증 포함) 및 2단 홀수 컬럼 끝 여백 보정으로 마지막 빈 페이지 차단
+ * - 🖼️ [이미지 포함 챕터 스냅 맵] mediaSnapMap 활성 시 scrolled 모드에서 이미지 2페이지 걸침을 허용하면서 상·하단 글자 잘림을 방지하는 페이지 경계 맵 연동
  * - 🛡️ [미열람 본문·데드락 가드] scrolled 미열람 본문 검사 및 paginated 실제 DOM 최대 스크롤 한계(domMaxScroll) 기반 atEnd 보정
  * - ✂️ [상단 잘림 & 빈 줄 스냅] scrolled 모드 이동/끝점 진입 시 상단 걸침 줄 및 소형 빈 줄을 첫 텍스트 줄에 정렬
  * - 📱 [네이티브 스크롤 격리] scrolled 모드에서 overscroll-behavior: contain으로 새로고침/외부 체이닝 차단
@@ -12,14 +13,17 @@
  */
 
 import {
+    buildScrolledSnapMap,
     calculateLayoutMetrics,
     calculateScrolledLineSnapDelta,
-    collectVisibleTextLines
+    collectVisibleTextLines,
+    detectDocumentMedia
 } from './ViewportSnap.js';
 
 const CORE_STYLE_ID = 'ewb-core-layout-style';
 const END_SPACER_ATTR = 'data-ewb-end-spacer';
 const IMG_LEAD_SPACER_ATTR = 'data-ewb-img-lead-spacer';
+const SNAP_MATCH_TOLERANCE_PX = 3;
 
 /**
  * paginated 모드에서 미세 가로 오버플로우(테두리/서브픽셀)로 인한 가짜 페이지 생성을 막기 위해
@@ -51,13 +55,17 @@ export class PaginatorLayout {
         this.flow = 'paginated';
         this.transition = 'instant';
         this._skipLeadingBlankLines = false;
+        this._mediaSnapMapEnabled = true;
+        this._hasDocumentMedia = false;
+        /** @type {Array<{ pageIndex: number, top: number, clipHeight: number }>|null} */
+        this._snapMap = null;
         this._scrollEndTimer = null;
         this._actualContentBottom = 0;
     }
 
     /**
-     * 현재 문서에 레이아웃 규격과 기본 조판 CSS를 적용하고 Spacer를 확정합니다.
-     * @param {Object} layoutOptions - ViewportSnap.calculateLayoutMetrics 입력 옵션 + transition
+     * 현재 문서에 레이아웃 규격과 기본 조판 CSS를 적용하고 스냅 맵 및 Spacer를 확정합니다.
+     * @param {Object} layoutOptions - ViewportSnap.calculateLayoutMetrics 입력 옵션 + transition/mediaSnapMap
      * @returns {{
      *   metrics: Object,
      *   totalPages: number,
@@ -72,13 +80,21 @@ export class PaginatorLayout {
         this.flow = layoutOptions.flow === 'scrolled' ? 'scrolled' : 'paginated';
         this.transition = layoutOptions.transition === 'smooth' ? 'smooth' : 'instant';
         this._skipLeadingBlankLines = Boolean(layoutOptions.skipLeadingBlankLines);
+        this._mediaSnapMapEnabled = layoutOptions.mediaSnapMap !== false;
         this.metrics = calculateLayoutMetrics({
             ...layoutOptions,
             flow: this.flow
         });
 
         this._injectCoreLayoutCss(this.metrics, layoutOptions);
-        this.ensureEndSpacer();
+        this._hasDocumentMedia = detectDocumentMedia(this.doc);
+
+        if (this.flow === 'scrolled' && this._mediaSnapMapEnabled && this._hasDocumentMedia) {
+            this.refreshScrolledSnapMap();
+        } else {
+            this._snapMap = null;
+            this.ensureEndSpacer();
+        }
 
         const m = this.metrics;
         const pagination = this.getPaginationMetrics();
@@ -86,7 +102,7 @@ export class PaginatorLayout {
             action: 'applyLayout',
             caller: 'PaginatorLayout',
             state: this.flow,
-            delta: `viewport=${m.usableWidth}x${m.usableHeight}px, margins(T:${m.paddingTop} B:${m.paddingBottom} L:${m.paddingLeft} R:${m.paddingRight}), box=${m.contentWidth}x${m.pageHeight}px (${m.fullLineCount}L×${m.exactLineHeightPx}px), ${m.columnCount}col(w:${m.columnWidth}/gap:${m.columnGap}), textBottom=${this._actualContentBottom}px`,
+            delta: `viewport=${m.usableWidth}x${m.usableHeight}px, margins(T:${m.paddingTop} B:${m.paddingBottom} L:${m.paddingLeft} R:${m.paddingRight}), box=${m.contentWidth}x${m.pageHeight}px (${m.fullLineCount}L×${m.exactLineHeightPx}px), ${m.columnCount}col(w:${m.columnWidth}/gap:${m.columnGap}), textBottom=${this._actualContentBottom}px, media=${this._hasDocumentMedia}, snapMap=${this._snapMap ? this._snapMap.length : 0}`,
             result: `pages=${pagination.totalPages}, step=${pagination.stepSize}px, maxScroll=${pagination.maxScrollPos}px`
         });
 
@@ -95,6 +111,89 @@ export class PaginatorLayout {
             totalPages: pagination.totalPages,
             stepSize: pagination.stepSize
         };
+    }
+
+    /**
+     * 이미지 포함 챕터의 scrolled 사전 페이지 경계 맵(snapMap)과 끝 스페이서를 재산출합니다.
+     * - 순수 텍스트 챕터이거나 mediaSnapMap 비활성 상태에서는 스냅 맵을 비우고 기본 Spacer만 유지합니다.
+     * @returns {Array<{ pageIndex: number, top: number, clipHeight: number }>|null}
+     */
+    refreshScrolledSnapMap() {
+        if (!this.doc?.body || !this.metrics || this.flow !== 'scrolled' || !this._mediaSnapMapEnabled) {
+            this._snapMap = null;
+            return null;
+        }
+
+        this._hasDocumentMedia = detectDocumentMedia(this.doc);
+        if (!this._hasDocumentMedia) {
+            this._snapMap = null;
+            this.ensureEndSpacer();
+            return null;
+        }
+
+        const built = buildScrolledSnapMap(this.doc, {
+            pageHeight: this.metrics.pageHeight,
+            exactLineHeightPx: this.metrics.exactLineHeightPx,
+            contentWidth: this.metrics.contentWidth
+        });
+
+        this._snapMap = built.pages;
+        this._actualContentBottom = built.contentBottom;
+        if (built.hasMedia) {
+            this._hasDocumentMedia = true;
+        }
+        this.ensureEndSpacer();
+
+        this.logger?.trace?.({
+            action: 'refreshScrolledSnapMap',
+            caller: 'PaginatorLayout',
+            state: this.flow,
+            delta: `pages=${this._snapMap.length}, contentBottom=${this._actualContentBottom}px, pageH=${this.metrics.pageHeight}px`,
+            result: 'snapMap_built'
+        });
+
+        return this._snapMap;
+    }
+
+    /**
+     * 현재 문서의 유효 이미지/미디어 포함 여부를 반환합니다.
+     * @returns {boolean}
+     */
+    hasMedia() {
+        return Boolean(this._hasDocumentMedia);
+    }
+
+    /**
+     * 사전 산출된 scrolled 스냅 맵 복사본을 반환합니다. (미사용 시 null)
+     * @returns {Array<{ pageIndex: number, top: number, clipHeight: number }>|null}
+     */
+    getScrolledSnapMap() {
+        return this._snapMap ? this._snapMap.map((p) => ({ ...p })) : null;
+    }
+
+    /**
+     * 현재 scrollTop이 스냅 맵의 페이지 경계(±3px)와 일치하는지 조회합니다.
+     * @param {number|null} [scrollPos=null] - 생략 시 현재 scroller.scrollTop 사용
+     * @returns {{ index: number, page: { pageIndex: number, top: number, clipHeight: number } }|null}
+     */
+    getMatchedSnapPage(scrollPos = null) {
+        if (this.flow !== 'scrolled' || !this._snapMap || this._snapMap.length === 0) {
+            return null;
+        }
+        const scroller = this.getScrollElement();
+        const pos = scrollPos !== null ? Number(scrollPos) : (scroller ? (scroller.scrollTop || 0) : 0);
+        let bestIdx = -1;
+        let bestDist = Infinity;
+
+        for (let i = 0; i < this._snapMap.length; i++) {
+            const dist = Math.abs(pos - this._snapMap[i].top);
+            if (dist <= SNAP_MATCH_TOLERANCE_PX && dist < bestDist) {
+                bestDist = dist;
+                bestIdx = i;
+            }
+        }
+        if (bestIdx === -1) return null;
+        return { index: bestIdx, page: this._snapMap[bestIdx] };
     }
 
     /**
@@ -284,8 +383,9 @@ export class PaginatorLayout {
     }
 
     /**
-     * 챕터 마지막 페이지가 화면 정수배로 딱 떨어지도록 끝 여백(Spacer)을 확정합니다.
-     * - scrolled 모드: 실제 텍스트/미디어 끝 좌표(actualContentBottom) 기준으로 유령 빈 페이지 생성을 차단하고 정수배 스페이서만 적용
+     * 챕터 마지막 페이지가 화면 정수배로 딱 떨어지거나 마지막 스냅 페이지까지 스크롤되도록 끝 여백(Spacer)을 확정합니다.
+     * - scrolled 스냅 맵 활성 시: 마지막 페이지 시작점 + pageHeight 까지 스크롤 여유를 보장해 maxScrollTop 클램핑 방지
+     * - 일반 scrolled 모드: 실제 텍스트/미디어 끝 좌표 기준으로 유령 빈 페이지 생성을 차단하고 정수배 스페이서만 적용
      * - paginated 2단 모드: 홀수 컬럼 마감 시 빈 오른쪽 컬럼 1칸을 보충해 마지막 페이지 겹침 차단
      */
     ensureEndSpacer() {
@@ -299,6 +399,36 @@ export class PaginatorLayout {
         if (this.flow === 'scrolled') {
             const scroller = this.getScrollElement();
             const pageH = this.metrics.pageHeight;
+
+            if (this._snapMap && this._snapMap.length > 0) {
+                const lastSnapTop = this._snapMap[this._snapMap.length - 1].top;
+                const minRequiredH = lastSnapTop + pageH;
+                const rawContentH = Math.max(body.scrollHeight, root.scrollHeight);
+                let finalSpacerH = rawContentH < minRequiredH - 1 ? Math.ceil(minRequiredH - rawContentH) : 0;
+
+                if (finalSpacerH > 0) {
+                    const spacer = this.doc.createElement('div');
+                    spacer.setAttribute(END_SPACER_ATTR, 'true');
+                    spacer.setAttribute('aria-hidden', 'true');
+                    spacer.style.cssText = `height: ${finalSpacerH}px !important; width: 100% !important; margin: 0 !important; padding: 0 !important; pointer-events: none !important;`;
+                    body.appendChild(spacer);
+
+                    if (scroller && scroller.scrollHeight < minRequiredH) {
+                        finalSpacerH += Math.ceil(minRequiredH - scroller.scrollHeight);
+                        spacer.style.setProperty('height', `${finalSpacerH}px`, 'important');
+                    }
+                }
+
+                this.logger?.trace?.({
+                    action: 'ensureEndSpacer',
+                    caller: 'PaginatorLayout:snapMap',
+                    state: this.flow,
+                    delta: `lastSnapTop=${lastSnapTop}px, minRequiredH=${minRequiredH}px, rawH=${rawContentH}px -> finalSpacer=${finalSpacerH}px`,
+                    result: finalSpacerH > 0 ? 'snap_end_spacer_applied' : 'no_spacer_needed'
+                });
+                return;
+            }
+
             const rawContentH = Math.max(body.scrollHeight, root.scrollHeight);
             const actualContentBottom = this._measureActualContentBottom();
             this._actualContentBottom = actualContentBottom;
@@ -313,7 +443,6 @@ export class PaginatorLayout {
             let neededSpacer = remainder > 1 ? Math.max(0, pageH - remainder) : 0;
             let ghostPageBlocked = false;
 
-            // 꼬리 공백/여백으로 본문 끝 페이지를 이미 넘겼거나 상한에 도달한 경우 유령 빈 페이지 스페이서 차단
             if (actualContentBottom > 0 && (docEndPage > textEndPage || rawContentH >= maxAllowedTotalH - 1)) {
                 neededSpacer = 0;
                 ghostPageBlocked = docEndPage > textEndPage;
@@ -451,8 +580,6 @@ export class PaginatorLayout {
 
     /**
      * scrolled 모드에서 현재 뷰포트 바닥(pageHeight) 아래에 아직 읽지 않은 텍스트 줄이나 미디어가 존재하는지 검사합니다.
-     * - 이미지/문단여백 등으로 scrollPos가 비정수배 위치에 서고 _actualContentBottom이 half-leading/여백 차이로 몇 px 초과할 때
-     *   이미 화면에 100% 표시된 마지막 줄 뒤에 빈 마지막 페이지가 열리는 현상을 차단합니다.
      * @param {number} pageHeight - 현재 뷰포트 1페이지 높이 (px)
      * @param {number} [maxRemainingScroll=pageHeight] - 남은 스크롤 여유 높이 (px)
      * @returns {boolean} 뷰포트 아래에 미열람 텍스트 또는 미디어가 존재하면 true
@@ -484,6 +611,50 @@ export class PaginatorLayout {
         }
 
         return false;
+    }
+
+    /**
+     * scrolled 자유 스크롤 복귀 경로에서 목표 뷰포트 상단 첫 줄이 경계 위로 1줄 이내로 잘려 걸쳤을 때 끌어내려 보정합니다.
+     * - 순수 텍스트 챕터의 기존 동작은 유지하고, 미디어 포함 챕터(또는 _snapMap 폴백)에서만 상단 걸침을 보정합니다.
+     * @param {'next'|'prev'} direction
+     * @param {number} baseTargetTop
+     * @param {number} currentScrollPos
+     * @param {number} maxScrollPos
+     * @returns {number}
+     * @private
+     */
+    _snapMediaChapterTopClip(direction, baseTargetTop, currentScrollPos, maxScrollPos) {
+        if (this.flow !== 'scrolled' || !this._hasDocumentMedia || !this.doc || !this.metrics) {
+            return baseTargetTop;
+        }
+        if (direction === 'prev' && baseTargetTop <= 1) {
+            return 0;
+        }
+
+        const pageH = this.metrics.pageHeight;
+        const lineH = this.metrics.exactLineHeightPx || 24;
+        const shift = baseTargetTop - currentScrollPos;
+        const lines = collectVisibleTextLines(this.doc, {
+            viewportTop: shift,
+            viewportBottom: shift + pageH,
+            viewportRight: this.metrics.contentWidth,
+            resolveLineText: false
+        });
+        if (lines.length === 0) return baseTargetTop;
+
+        const firstLine = lines[0];
+        const relTop = firstLine.top - shift;
+        if (relTop < -0.5 && Math.abs(relTop) <= lineH + 2) {
+            const pullUp = Math.ceil(Math.abs(relTop));
+            const candidate = Math.max(0, Math.min(maxScrollPos, baseTargetTop - pullUp));
+            if (direction === 'next' && candidate > currentScrollPos + 1) {
+                return candidate;
+            }
+            if (direction === 'prev' && candidate < currentScrollPos - 1) {
+                return candidate;
+            }
+        }
+        return baseTargetTop;
     }
 
     /**
@@ -578,6 +749,7 @@ export class PaginatorLayout {
 
     /**
      * 현재 챕터의 총 페이지, 현재 페이지(0-based), 경계 여부를 반환합니다.
+     * - scrolled 스냅 맵 활성 시: snapMap 배열 기준으로 totalPages, currentPage, atEnd를 일관 반환합니다.
      * - paginated 모드에서는 실제 DOM 최대 스크롤 가능 거리(domMaxScroll)를 함께 반영해 가로 오버플로우 데드락을 방지합니다.
      * @returns {{
      *   currentPage: number,
@@ -633,6 +805,35 @@ export class PaginatorLayout {
         }
 
         const stepSize = Math.max(100, this.metrics.pageHeight);
+        const scrollPos = Math.max(0, scroller.scrollTop || 0);
+
+        if (this._snapMap && this._snapMap.length > 0) {
+            const totalPages = this._snapMap.length;
+            const lastSnapTop = this._snapMap[totalPages - 1].top;
+            const domMaxScroll = Math.max(0, (scroller.scrollHeight || stepSize) - stepSize);
+            const maxScrollPos = Math.max(lastSnapTop, domMaxScroll);
+
+            let currentPage = 0;
+            for (let i = 0; i < totalPages; i++) {
+                if (this._snapMap[i].top <= scrollPos + SNAP_MATCH_TOLERANCE_PX) {
+                    currentPage = i;
+                } else {
+                    break;
+                }
+            }
+
+            const atEnd = totalPages <= 1 || (currentPage >= totalPages - 1 && scrollPos >= lastSnapTop - 2);
+            return {
+                currentPage,
+                totalPages,
+                stepSize,
+                scrollPos,
+                maxScrollPos,
+                atStart: scrollPos <= 1,
+                atEnd
+            };
+        }
+
         const scrollH = Math.max(stepSize, scroller.scrollHeight);
         const contentBottom = this._actualContentBottom > 0 ? this._actualContentBottom : 0;
         const maxAllowedTotalH = contentBottom > 0
@@ -640,7 +841,6 @@ export class PaginatorLayout {
             : scrollH;
         const effectiveScrollH = Math.min(scrollH, maxAllowedTotalH);
         const totalPages = Math.max(1, Math.ceil((effectiveScrollH - 2) / stepSize));
-        const scrollPos = Math.max(0, scroller.scrollTop || 0);
         const maxScrollPos = Math.max(0, effectiveScrollH - stepSize);
         const atContentEnd = contentBottom > 0 && (scrollPos + stepSize >= contentBottom - 0.5);
         const atEnd = scrollPos >= maxScrollPos - 2 || atContentEnd;
@@ -671,15 +871,17 @@ export class PaginatorLayout {
         if (!scroller) return { moved: false, currentPage: 0, totalPages: 1 };
 
         const clampedPage = Math.min(stats.totalPages - 1, Math.max(0, Math.floor(Number(pageIndex) || 0)));
-        const rawTargetPos = clampedPage * stats.stepSize;
-        const targetPos = this.flow === 'paginated'
-            ? Math.min(stats.maxScrollPos, rawTargetPos)
-            : rawTargetPos;
         const scrollBehavior = behavior === 'smooth' ? 'smooth' : 'instant';
 
+        let targetPos;
         if (this.flow === 'paginated') {
+            targetPos = Math.min(stats.maxScrollPos, clampedPage * stats.stepSize);
             scroller.scrollTo({ left: targetPos, behavior: scrollBehavior });
+        } else if (this._snapMap && this._snapMap.length > 0) {
+            targetPos = this._snapMap[clampedPage]?.top ?? 0;
+            scroller.scrollTo({ top: targetPos, behavior: scrollBehavior });
         } else {
+            targetPos = clampedPage * stats.stepSize;
             scroller.scrollTo({ top: targetPos, behavior: scrollBehavior });
         }
 
@@ -700,12 +902,17 @@ export class PaginatorLayout {
 
     /**
      * 챕터의 마지막 페이지로 즉시 이동합니다. (이전 챕터 경계 진입 및 사전 대기 시 사용)
-     * - scrolled 모드에서는 마지막 페이지 이동 직후 상단 경계 줄 잘림 여부를 검사해 줄 경계로 스냅합니다.
+     * - scrolled 스냅 맵 활성 시: 마지막 스냅 페이지로 즉시 이동
+     * - 일반 scrolled 모드에서는 마지막 페이지 이동 직후 상단 경계 줄 잘림 여부를 검사해 줄 경계로 스냅합니다.
      * @returns {{ moved: boolean, currentPage: number, totalPages: number }}
      */
     goToEnd() {
         const stats = this.getPaginationMetrics();
         const res = this.goToPage(stats.totalPages - 1, 'instant');
+
+        if (this.flow === 'scrolled' && this._snapMap && this._snapMap.length > 0) {
+            return res;
+        }
 
         if (this.flow === 'scrolled' && this.doc && this.metrics) {
             const scroller = this.getScrollElement();
@@ -762,7 +969,8 @@ export class PaginatorLayout {
 
     /**
      * 다음 페이지로 이동합니다. 경계에 도달한 경우 moved=false, atBoundary='end'를 반환합니다.
-     * - scrolled 모드 챕터 끝 직전 페이지에서는 뷰포트 아래에 미열람 텍스트/이미지가 없으면 빈 마지막 페이지를 건너뛰고 즉시 경계 인계합니다.
+     * - scrolled 스냅 맵 경계에 위치할 때는 snapMap 다음 인덱스로 1:1 이동합니다.
+     * - 자유 스크롤·CFI 점프 후 경계 중간일 때는 동적 스냅 및 상단 걸침 보정으로 안전 이동합니다.
      * @param {Object} [options={}]
      * @param {number|null} [options.distance=null] - 세로 모드 명시적 이동 거리(px)
      * @param {boolean} [options.lineSnap=true] - 세로 모드 줄 경계 자동 스냅 사용 여부
@@ -788,10 +996,52 @@ export class PaginatorLayout {
         }
 
         const behavior = options.behavior || this.transition;
+        const scrollBehavior = behavior === 'smooth' ? 'smooth' : 'instant';
 
         if (this.flow === 'paginated') {
             const res = this.goToPage(stats.currentPage + 1, behavior);
             return { ...res, atBoundary: null };
+        }
+
+        const scroller = this.getScrollElement();
+
+        // 사전 계산된 스냅 맵 경계 일치 시 0ms 정밀 이동
+        if (this._snapMap && this._snapMap.length > 0 && !options.distance && options.lineSnap !== false) {
+            const matched = this.getMatchedSnapPage(stats.scrollPos);
+            if (matched) {
+                if (matched.index >= this._snapMap.length - 1) {
+                    return {
+                        moved: false,
+                        atBoundary: 'end',
+                        currentPage: stats.currentPage,
+                        totalPages: stats.totalPages
+                    };
+                }
+                const targetTop = this._snapMap[matched.index + 1].top;
+                if (targetTop <= stats.scrollPos + 1) {
+                    return {
+                        moved: false,
+                        atBoundary: 'end',
+                        currentPage: stats.currentPage,
+                        totalPages: stats.totalPages
+                    };
+                }
+                scroller.scrollTo({ top: targetTop, behavior: scrollBehavior });
+                const updated = this.getPaginationMetrics();
+                this.logger?.trace?.({
+                    action: 'nextPage',
+                    caller: 'PaginatorLayout:snapMap',
+                    state: this.flow,
+                    delta: `pos=${stats.scrollPos.toFixed(1)} -> ${targetTop}px (snapIdx=${matched.index + 1}/${this._snapMap.length})`,
+                    result: `moved page=${updated.currentPage + 1}/${updated.totalPages}`
+                });
+                return {
+                    moved: true,
+                    atBoundary: null,
+                    currentPage: updated.currentPage,
+                    totalPages: updated.totalPages
+                };
+            }
         }
 
         const lineH = Math.max(12, Number(this.metrics?.exactLineHeightPx || 24));
@@ -833,11 +1083,13 @@ export class PaginatorLayout {
             }
         }
 
-        const scroller = this.getScrollElement();
         const baseNextTop = Math.min(stats.maxScrollPos, stats.scrollPos + delta);
-        const nextTop = (options.lineSnap !== false && !options.distance)
+        let nextTop = (options.lineSnap !== false && !options.distance)
             ? this._alignScrolledTargetTop('next', baseNextTop, stats.scrollPos, stats.maxScrollPos)
             : baseNextTop;
+        if (options.lineSnap !== false && !options.distance) {
+            nextTop = this._snapMediaChapterTopClip('next', nextTop, stats.scrollPos, stats.maxScrollPos);
+        }
 
         // 보정 후에도 사실상 0px 이동이라면 챕터 경계로 인계하여 헛페이지 정체 차단
         if (nextTop <= stats.scrollPos + 1) {
@@ -856,7 +1108,7 @@ export class PaginatorLayout {
             };
         }
 
-        scroller.scrollTo({ top: nextTop, behavior: behavior === 'smooth' ? 'smooth' : 'instant' });
+        scroller.scrollTo({ top: nextTop, behavior: scrollBehavior });
 
         const updated = this.getPaginationMetrics();
         this.logger?.trace?.({
@@ -876,6 +1128,7 @@ export class PaginatorLayout {
 
     /**
      * 이전 페이지로 이동합니다. 경계에 도달한 경우 moved=false, atBoundary='start'를 반환합니다.
+     * - scrolled 스냅 맵 경계에 위치할 때는 snapMap 이전 인덱스로 대칭 이동합니다.
      * @param {Object} [options={}]
      * @param {number|null} [options.distance=null] - 세로 모드 명시적 이동 거리(px)
      * @param {boolean} [options.lineSnap=true] - 세로 모드 줄 경계 자동 스냅 사용 여부
@@ -901,10 +1154,43 @@ export class PaginatorLayout {
         }
 
         const behavior = options.behavior || this.transition;
+        const scrollBehavior = behavior === 'smooth' ? 'smooth' : 'instant';
 
         if (this.flow === 'paginated') {
             const res = this.goToPage(stats.currentPage - 1, behavior);
             return { ...res, atBoundary: null };
+        }
+
+        const scroller = this.getScrollElement();
+
+        if (this._snapMap && this._snapMap.length > 0 && !options.distance && options.lineSnap !== false) {
+            const matched = this.getMatchedSnapPage(stats.scrollPos);
+            if (matched) {
+                if (matched.index <= 0) {
+                    return {
+                        moved: false,
+                        atBoundary: 'start',
+                        currentPage: stats.currentPage,
+                        totalPages: stats.totalPages
+                    };
+                }
+                const targetTop = this._snapMap[matched.index - 1].top;
+                scroller.scrollTo({ top: targetTop, behavior: scrollBehavior });
+                const updated = this.getPaginationMetrics();
+                this.logger?.trace?.({
+                    action: 'prevPage',
+                    caller: 'PaginatorLayout:snapMap',
+                    state: this.flow,
+                    delta: `pos=${stats.scrollPos.toFixed(1)} -> ${targetTop}px (snapIdx=${matched.index - 1}/${this._snapMap.length})`,
+                    result: `moved page=${updated.currentPage + 1}/${updated.totalPages}`
+                });
+                return {
+                    moved: true,
+                    atBoundary: null,
+                    currentPage: updated.currentPage,
+                    totalPages: updated.totalPages
+                };
+            }
         }
 
         let delta = Number(options.distance || 0);
@@ -925,13 +1211,15 @@ export class PaginatorLayout {
             }
         }
 
-        const scroller = this.getScrollElement();
         const basePrevTop = Math.max(0, stats.scrollPos - delta);
-        const prevTop = (options.lineSnap !== false && !options.distance)
+        let prevTop = (options.lineSnap !== false && !options.distance)
             ? this._alignScrolledTargetTop('prev', basePrevTop, stats.scrollPos, stats.maxScrollPos)
             : basePrevTop;
+        if (options.lineSnap !== false && !options.distance) {
+            prevTop = this._snapMediaChapterTopClip('prev', prevTop, stats.scrollPos, stats.maxScrollPos);
+        }
 
-        scroller.scrollTo({ top: prevTop, behavior: behavior === 'smooth' ? 'smooth' : 'instant' });
+        scroller.scrollTo({ top: prevTop, behavior: scrollBehavior });
 
         const updated = this.getPaginationMetrics();
         this.logger?.trace?.({
@@ -1023,6 +1311,8 @@ export class PaginatorLayout {
             clearTimeout(this._scrollEndTimer);
             this._scrollEndTimer = null;
         }
+        this._snapMap = null;
+        this._hasDocumentMedia = false;
         this._actualContentBottom = 0;
         this.doc = null;
         this.metrics = null;

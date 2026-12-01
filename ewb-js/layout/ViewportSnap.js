@@ -3,12 +3,17 @@
  * - 📏 [짝수 베이스라인 연산] 가용 높이 ÷ 짝수 줄높이 = 반쪽 잘림 없는 정밀 컬럼 높이 확정
  * - 🔬 [실제 렌더링 라인 수집] TreeWalker + Range.getClientRects()로 화면 내 모든 줄 및 경계 걸침 계측
  * - 📰 [2단 컬럼 우선 정렬] 다단(2col) 모드에서 왼쪽 컬럼 전체 후 오른쪽 컬럼 순서로 정렬해 firstLine 역전 차단
+ * - 🖼️ [이미지·표 교차 스냅 맵] scrolled 모드에서 이미지 2페이지 걸침은 허용하되, 표 등 반 줄 어긋난 행은 최하단 5줄 이내에서 함께 마스킹해 상·하단 글자 잘림 차단
  * - 🎯 [노드/오프셋 동시 반환] 첫 줄·마지막 줄의 (node, startOffset, endOffset)을 함께 반환해 CFI/TTS 1회 패스 연동
  * - 🛡️ [물리 2단 가드 & 서로게이트 보호] 2단 최소폭 미달 시 1단 일치 보정 및 UTF-16 서로게이트 페어 절단 방어
  * - 🌐 [독립 순수 모듈] 외부 앱 상태나 라이브러리 의존성 없이 순수 DOM/Math 표준으로만 동작
  * 파일 경로: web/ewb-js/layout/ViewportSnap.js
  * @module ewb-js/layout/ViewportSnap
  */
+
+const END_SPACER_SELECTOR = '[data-ewb-end-spacer="true"], [data-ewb-img-lead-spacer="true"]';
+const MAX_BOTTOM_MASK_LINES = 5;
+const MAX_CROSS_LINE_ADJUST_STEPS = 16;
 
 /**
  * 폰트 크기(px)와 줄간격 배수로 짝수 정수화된 정확한 1줄 높이(px)를 산출합니다.
@@ -404,7 +409,272 @@ export function getLastVisibleLine(doc, options = {}) {
 }
 
 /**
+ * 하단 절단선(cutY)을 위아래로 관통하는 반 줄 어긋난 줄(표 셀 등)이 존재할 경우,
+ * 최하단 5줄(minAllowedCutY) 범위 안에서 관통되는 줄이 없을 때까지 절단 경계를 위쪽 줄 top으로 확장합니다.
+ * - 무한 루프 및 과도한 화면 가림을 막기 위해 최대 조정 횟수(16회) 및 minAllowedCutY 하한을 준수합니다.
+ * @param {Array<Object>} lines - Y좌표 순으로 정렬된 라인 목록
+ * @param {number} initialCutY - 1차 하단 절단 후보 Y좌표
+ * @param {number} minAllowedCutY - 마스킹 허용 최상단 하한 (최하단 5줄 제한)
+ * @param {(line: Object) => number} getTop - 라인 상단 좌표 접근자
+ * @param {(line: Object) => number} getBottom - 라인 하단 좌표 접근자
+ * @returns {number} 교차 줄을 포함해 마스킹할 최종 절단 경계 Y좌표
+ */
+export function resolveNonCrossingCutY(lines, initialCutY, minAllowedCutY, getTop, getBottom) {
+    let cutY = Number(initialCutY);
+    if (!Array.isArray(lines) || lines.length === 0 || !Number.isFinite(cutY)) {
+        return cutY;
+    }
+
+    const safeMinY = Number(minAllowedCutY);
+    for (let step = 0; step < MAX_CROSS_LINE_ADJUST_STEPS; step++) {
+        let lowestCrossTop = null;
+        for (const item of lines) {
+            const top = getTop(item);
+            const bottom = getBottom(item);
+            if (top >= cutY - 0.1) continue;
+            if (bottom > cutY + 0.5) {
+                if (lowestCrossTop === null || top < lowestCrossTop) {
+                    lowestCrossTop = top;
+                }
+            }
+        }
+
+        if (lowestCrossTop === null || lowestCrossTop >= cutY - 0.1) {
+            break;
+        }
+        if (lowestCrossTop < safeMinY) {
+            break;
+        }
+        cutY = lowestCrossTop;
+    }
+
+    return cutY;
+}
+
+/**
+ * 지정된 수직 구간([topBound, bottomBound]) 내에 렌더링된 이미지/미디어 요소가 존재하는지 확인합니다.
+ * @param {Document} doc
+ * @param {number} topBound
+ * @param {number} bottomBound
+ * @returns {boolean}
+ */
+function hasVisibleMediaInBand(doc, topBound, bottomBound) {
+    if (!doc?.body || bottomBound <= topBound + 1) return false;
+    const mediaList = doc.body.querySelectorAll('img, svg, video, canvas, iframe, object, embed');
+    for (const el of mediaList) {
+        if (el.closest?.(END_SPACER_SELECTOR)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width > 1 && r.height > 1 && r.bottom > topBound + 1 && r.top < bottomBound - 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * 챕터 Document 내에 실제 렌더링 가능한 이미지/미디어 요소가 포함되어 있는지 감지합니다.
+ * - 마운트/프리로드 완료 후 DOM 기준으로 O(N) 판별하며 스페이서 노드는 제외합니다.
+ * @param {Document|null} doc - 대상 iframe 내부 Document
+ * @returns {boolean} 유효 미디어 포함 여부
+ */
+export function detectDocumentMedia(doc) {
+    if (!doc?.body) return false;
+    try {
+        const mediaNodes = doc.body.querySelectorAll('img, svg, video, canvas, iframe, object, embed');
+        for (const el of mediaNodes) {
+            if (el.closest?.(END_SPACER_SELECTOR)) continue;
+            const tag = el.tagName?.toLowerCase?.();
+            if (tag === 'img' && !el.complete && (el.getAttribute('src') || el.src)) {
+                return true;
+            }
+            const rect = el.getBoundingClientRect();
+            if (rect.width > 1 && rect.height > 1) {
+                return true;
+            }
+        }
+    } catch (e) {}
+    return false;
+}
+
+/**
+ * 🖼️ 이미지 포함 챕터 전용 `scrolled` 페이지 경계 맵(Page Snap Map)을 사전 산출합니다.
+ * - 이미지가 2페이지에 걸쳐 보이는 연속 흐름은 그대로 허용하면서, 페이지 상·하단 경계에서 텍스트 줄이 반 잘리지 않도록 페이지 시작점과 하단 마스킹 높이를 확정합니다.
+ * - 동일 수평 행(absTop 차이 <= 2px)만 병합해 표 등에서 반 줄 어긋난 셀의 좌표를 보존하고, 최하단 5줄 이내에서 절단선 교차 줄을 함께 마스킹합니다.
+ * @param {Document} doc - 대상 iframe 내부 Document
+ * @param {Object} [options={}]
+ * @param {number} [options.pageHeight=800] - 조판 1페이지 높이 (px)
+ * @param {number} [options.exactLineHeightPx=24] - 짝수 정수화된 1줄 높이 (px)
+ * @param {number} [options.contentWidth] - 콘텐츠 가용 가로폭 (px)
+ * @returns {{
+ *   pages: Array<{ pageIndex: number, top: number, clipHeight: number }>,
+ *   contentBottom: number,
+ *   hasMedia: boolean
+ * }}
+ */
+export function buildScrolledSnapMap(doc, { pageHeight = 800, exactLineHeightPx = 24, contentWidth } = {}) {
+    const safePageH = Math.max(100, Number(pageHeight) || 800);
+    const safeLineH = Math.max(12, Number(exactLineHeightPx) || 24);
+    const fallback = {
+        pages: [{ pageIndex: 0, top: 0, clipHeight: safePageH }],
+        contentBottom: 0,
+        hasMedia: false
+    };
+    if (!doc || !doc.body) return fallback;
+
+    const win = doc.defaultView;
+    const scroller = doc.scrollingElement || doc.documentElement || doc.body;
+    const scrollTop = scroller ? (scroller.scrollTop || 0) : 0;
+    const safeWidth = Math.max(100, Number(contentWidth) || doc.documentElement?.clientWidth || win?.innerWidth || 360);
+    const nodeFilter = win?.NodeFilter || NodeFilter;
+
+    const rawRects = [];
+    const walker = doc.createTreeWalker(doc.body, nodeFilter.SHOW_TEXT, {
+        acceptNode: (n) => {
+            const parent = n.parentElement;
+            if (!parent) return nodeFilter.FILTER_REJECT;
+            if (parent.closest?.(END_SPACER_SELECTOR)) return nodeFilter.FILTER_REJECT;
+            const tag = parent.tagName.toLowerCase();
+            if (tag === 'script' || tag === 'style' || tag === 'noscript') return nodeFilter.FILTER_REJECT;
+            return n.nodeValue && n.nodeValue.replace(/[\s\u00A0\u3000\r\n\t]/g, '').length > 0
+                ? nodeFilter.FILTER_ACCEPT
+                : nodeFilter.FILTER_SKIP;
+        }
+    });
+
+    const range = doc.createRange();
+    try {
+        let textNode;
+        while ((textNode = walker.nextNode())) {
+            range.selectNodeContents(textNode);
+            for (const r of range.getClientRects()) {
+                if (r.width <= 0 || r.height <= 0) continue;
+                if (r.left < -2 || r.left >= safeWidth) continue;
+                rawRects.push({
+                    absTop: r.top + scrollTop,
+                    absBottom: r.bottom + scrollTop,
+                    height: r.height
+                });
+            }
+        }
+    } finally {
+        range.detach();
+    }
+
+    rawRects.sort((a, b) => (a.absTop - b.absTop) || (a.absBottom - b.absBottom));
+
+    // 동일 수평 행(<= 2px)만 병합해 표 셀의 반 줄 어긋남(12px 등)이 뭉쳐지지 않게 보존
+    const visualLines = [];
+    for (const r of rawRects) {
+        const last = visualLines[visualLines.length - 1];
+        if (last && Math.abs(r.absTop - last.absTop) <= 2) {
+            last.absTop = Math.min(last.absTop, r.absTop);
+            last.absBottom = Math.max(last.absBottom, r.absBottom);
+            last.height = last.absBottom - last.absTop;
+            continue;
+        }
+        visualLines.push({ absTop: r.absTop, absBottom: r.absBottom, height: r.height });
+    }
+
+    const mediaBoxes = [];
+    let hasMedia = false;
+    const mediaNodes = doc.body.querySelectorAll('img, svg, video, canvas, hr, audio[controls], iframe, object, embed');
+    for (const el of mediaNodes) {
+        if (el.closest?.(END_SPACER_SELECTOR)) continue;
+        const mRect = el.getBoundingClientRect();
+        if (mRect.width <= 0 || mRect.height <= 0) continue;
+        const absTop = mRect.top + scrollTop;
+        const absBottom = mRect.bottom + scrollTop;
+        mediaBoxes.push({ absTop, absBottom, width: mRect.width, height: mRect.height });
+        if (el.tagName.toLowerCase() !== 'hr' && mRect.width > 1 && mRect.height > 1) {
+            hasMedia = true;
+        }
+    }
+
+    const maxTextBottom = visualLines.length > 0 ? visualLines.reduce((m, l) => Math.max(m, l.absBottom), 0) : 0;
+    const maxMediaBottom = mediaBoxes.length > 0 ? mediaBoxes.reduce((m, b) => Math.max(m, b.absBottom), 0) : 0;
+    const contentBottom = Number(Math.max(maxTextBottom, maxMediaBottom).toFixed(2));
+
+    const pages = [];
+    let cursorTop = 0;
+    let lineIdx = 0;
+    const maxIterations = 2000;
+
+    for (let iter = 0; iter < maxIterations; iter++) {
+        const limitBottom = cursorTop + safePageH;
+
+        while (lineIdx < visualLines.length && visualLines[lineIdx].absBottom <= cursorTop + 0.5) {
+            lineIdx++;
+        }
+
+        let cutLine = null;
+        const pageCandidateLines = [];
+        for (let i = lineIdx; i < visualLines.length; i++) {
+            const line = visualLines[i];
+            if (line.absTop >= limitBottom) break;
+            pageCandidateLines.push(line);
+            if (!cutLine && line.absTop < limitBottom - 0.05 && line.absBottom > limitBottom + 0.1) {
+                cutLine = line;
+            }
+        }
+
+        let clipHeight = safePageH;
+        let nextTop = limitBottom;
+
+        if (cutLine && cutLine.absTop > cursorTop + 1) {
+            const minAllowedCutY = Math.max(
+                cursorTop + safeLineH,
+                limitBottom - (safeLineH * MAX_BOTTOM_MASK_LINES)
+            );
+            const resolvedCutY = resolveNonCrossingCutY(
+                pageCandidateLines,
+                cutLine.absTop,
+                minAllowedCutY,
+                (l) => l.absTop,
+                (l) => l.absBottom
+            );
+
+            // 위쪽 온전한 마지막 줄이 1px이라도 깎이지 않도록 prevBottom 이상 경계 보장
+            let prevBottom = cursorTop;
+            for (const item of pageCandidateLines) {
+                if (item.absTop < resolvedCutY - 0.1 && item.absBottom <= resolvedCutY + 0.5 && item.absBottom > prevBottom) {
+                    prevBottom = item.absBottom;
+                }
+            }
+
+            const idealClip = Math.floor(resolvedCutY - cursorTop - 0.2);
+            const minSafeClip = prevBottom > cursorTop ? Math.ceil(prevBottom - cursorTop) : 12;
+            const maxCutClip = Math.floor(resolvedCutY - cursorTop);
+            const safeClip = Math.min(maxCutClip, Math.max(12, Math.max(idealClip, minSafeClip)));
+
+            clipHeight = Math.max(12, Math.min(safePageH, safeClip));
+            nextTop = Math.max(cursorTop + safeLineH, Math.floor(resolvedCutY));
+        }
+
+        pages.push({
+            pageIndex: pages.length,
+            top: cursorTop,
+            clipHeight
+        });
+
+        if (nextTop >= contentBottom - 0.5) break;
+        const hasTextAfter = visualLines.some((l) => l.absBottom > nextTop + 0.5);
+        const hasMediaAfter = mediaBoxes.some((m) => m.width > 10 && m.height > 10 && m.absBottom > nextTop + 2);
+        if (!hasTextAfter && !hasMediaAfter) break;
+
+        cursorTop = nextTop;
+    }
+
+    if (pages.length === 0) {
+        pages.push({ pageIndex: 0, top: 0, clipHeight: safePageH });
+    }
+
+    return { pages, contentBottom, hasMedia };
+}
+
+/**
  * 세로(scrolled) 페이지 단위 이동 시 경계 걸침 줄을 기준으로 정확한 다음/이전 이동 거리(px)를 계산합니다.
+ * - next 이동 시 표 등으로 반 줄 어긋난 교차 줄이 있으면 최하단 5줄 이내에서 함께 다음 페이지 시작점으로 맞춥니다.
+ * - prev 이동 시 화면 상단에 이미지가 먼저 놓여 첫 텍스트가 크게 내려온 경우 topOffset 오차를 차단합니다.
  * @param {Document} doc - iframe 내부 Document
  * @param {'next'|'prev'} direction - 이동 방향
  * @param {number} pageHeight - 1페이지 기준 조판 높이 (px)
@@ -430,20 +700,35 @@ export function calculateScrolledLineSnapDelta(doc, direction, pageHeight, exact
     }
 
     if (direction === 'next') {
+        const minAllowedCutY = Math.max(safeLineH, safePageH - (safeLineH * MAX_BOTTOM_MASK_LINES));
         const fully = lines.filter((l) => l.isFullyVisible);
         if (fully.length > 0) {
             const lastFull = fully[fully.length - 1];
             const lastFullIdx = lines.indexOf(lastFull);
             const partialNext = lines[lastFullIdx + 1];
             if (partialNext && partialNext.top > 0) {
-                const snapped = Math.max(safeLineH, Math.min(safePageH + safeLineH, partialNext.top));
+                const resolvedTop = resolveNonCrossingCutY(
+                    lines,
+                    partialNext.top,
+                    minAllowedCutY,
+                    (l) => l.top,
+                    (l) => l.bottom
+                );
+                const snapped = Math.max(safeLineH, Math.min(safePageH + safeLineH, resolvedTop));
                 return { distance: Number(snapped.toFixed(2)), reason: 'snap_next_partial_line' };
             }
         } else {
             // 온전한 줄이 0개이고 하단 경계에 걸친 줄만 존재하는 경우에도 해당 줄 시작점으로 스냅
             const partialBottom = lines.find((l) => l.bottomCutPx > 0.5 && l.top > 0);
             if (partialBottom) {
-                const snapped = Math.max(safeLineH, Math.min(safePageH + safeLineH, partialBottom.top));
+                const resolvedTop = resolveNonCrossingCutY(
+                    lines,
+                    partialBottom.top,
+                    minAllowedCutY,
+                    (l) => l.top,
+                    (l) => l.bottom
+                );
+                const snapped = Math.max(safeLineH, Math.min(safePageH + safeLineH, resolvedTop));
                 return { distance: Number(snapped.toFixed(2)), reason: 'snap_next_partial_no_full' };
             }
         }
@@ -452,6 +737,9 @@ export function calculateScrolledLineSnapDelta(doc, direction, pageHeight, exact
 
     const first = lines[0];
     const topOffset = first ? Math.max(0, first.top) : 0;
+    if (topOffset > safeLineH * 2.5 && hasVisibleMediaInBand(doc, 0, topOffset)) {
+        return { distance: safePageH, reason: 'exact_page_height_media_above' };
+    }
     const prevDist = Math.max(safeLineH, Math.min(safePageH, safePageH - topOffset));
     return { distance: Number(prevDist.toFixed(2)), reason: 'snap_prev_top_offset' };
 }
