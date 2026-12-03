@@ -522,6 +522,19 @@ export class ResourceResolver {
     }
 
     /**
+     * 현재 보유 중인 Blob URL 캐시 통계 및 해제 여부를 읽기 전용으로 반환합니다.
+     * @returns {{ blobCount: number, cssBlobCount: number, totalBlobCount: number, isDisposed: boolean }}
+     */
+    getStats() {
+        return {
+            blobCount: this._blobCache.size,
+            cssBlobCount: this._resolvedCssCache.size,
+            totalBlobCount: this._blobCache.size + this._resolvedCssCache.size,
+            isDisposed: this._isDisposed
+        };
+    }
+
+    /**
      * 생성된 모든 Blob URL을 즉시 revoke하고 캐시를 초기화합니다.
      */
     dispose() {

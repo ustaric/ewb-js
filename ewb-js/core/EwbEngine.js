@@ -8,6 +8,7 @@
  * - 📐 [한 줄 스냅 & 부드러운 스크롤] ViewportSnap + PaginatorLayout 기반으로 가로/세로/애니메이션 제어
  * - 📱 [네이티브 스크롤 정착 동기화] scrolled 모드 네이티브 스크롤 정착 시 1회 relocate 발행
  * - 🧭 [입력 출처(source) 계약] trigger(동작) + source(입력 장치/호출자)를 엔진 로그 및 relocate 이벤트에 일관 전달
+ * - 📡 [온디맨드 진단 계약] diagnostics(기본 false) + setDiagnosticsEnabled / getDiagnosticsSnapshot / 'diagnostics' 이벤트 제공 (OFF 시 부하 0%)
  * - 🔬 [정밀 뷰포트 추적 로그] 이동 시 첫째/마지막 줄, 줄·문단 수, 상하좌우 여백, 상·하단 잘림 실측치 통합 출력
  * - 🎯 [전체 API 개방] 이동, 좌표/라인 측정, 재조판, 검색, CFI 코덱, 프레임 순회까지 외부 커스텀 API 100% 개방
  * 파일 경로: web/ewb-js/core/EwbEngine.js
@@ -44,6 +45,7 @@ export class EwbEngine {
      * @param {boolean} [options.skipLeadingBlankLines=false] - scrolled 모드 페이지 이동 시 상단 소형 빈 줄 스킵 여부
      * @param {boolean} [options.mediaSnapMap=true] - scrolled 모드 이미지 포함 챕터 사전 스냅 맵 계산 활성 여부
      * @param {boolean} [options.autoResize=true] - 컨테이너 ResizeObserver 자동 relayout 활성 여부 (외부 뷰포트 제어 시 false)
+     * @param {boolean} [options.diagnostics=false] - 온디맨드 진단 계측 활성 여부
      * @param {number} [options.fontSize=16] - 기본 글자 크기 (px)
      * @param {number} [options.lineHeight=1.4] - 기본 줄간격 배수
      * @param {Object} [options.margins] - { top, bottom, left, right }
@@ -68,6 +70,14 @@ export class EwbEngine {
         this._isDestroyed = false;
         this._isSuspended = false;
         this._openToken = 0;
+
+        this._diagnosticsEnabled = Boolean(options.diagnostics);
+        this._diagTimings = {
+            lastOpenMs: null,
+            lastParseMs: null,
+            lastRelayoutMs: null,
+            lastGoToMs: null
+        };
 
         this._baseBackgroundColor = options.backgroundColor || 'transparent';
         this._theme = null;
@@ -134,6 +144,8 @@ export class EwbEngine {
                 this.state !== EngineState.SUSPENDED &&
                 this.state !== EngineState.DESTROYED
             ),
+            diagnostics: this._diagnosticsEnabled,
+            onDiagnosticsEvent: (payload) => this._emitDiagnostics('slot', payload),
             hookBus: this.hookBus,
             logger: this.logger
         });
@@ -151,6 +163,113 @@ export class EwbEngine {
             delta: `${this._lastObservedSize.width}x${this._lastObservedSize.height}px, margins(T:${this.layoutOptions.marginTop} B:${this.layoutOptions.marginBottom} L:${this.layoutOptions.marginLeft} R:${this.layoutOptions.marginRight}), autoResize=${this._autoResize}, mediaSnapMap=${this.layoutOptions.mediaSnapMap}`,
             result: `slotMode=${this.slots.slotMode}, flow=${this.layoutOptions.flow}`
         });
+    }
+
+    /**
+     * 온디맨드 진단 모드 활성 시에만 'diagnostics' 표준 이벤트를 발행합니다.
+     * @param {'engine'|'slot'} domain
+     * @param {Object} [detail={}]
+     * @private
+     */
+    _emitDiagnostics(domain, detail = {}) {
+        if (!this._diagnosticsEnabled || this._isDestroyed) return;
+        this._emit('diagnostics', { domain, ...detail });
+    }
+
+    /**
+     * 현재 엔진의 온디맨드 진단 계측 활성화 여부를 반환합니다.
+     * @returns {boolean}
+     */
+    isDiagnosticsEnabled() {
+        return this._diagnosticsEnabled;
+    }
+
+    /**
+     * 엔진과 하위 슬롯/프레임의 온디맨드 진단 계측 모드를 ON/OFF 전환합니다.
+     * @param {boolean} [enabled=false]
+     */
+    setDiagnosticsEnabled(enabled = false) {
+        if (this._isDestroyed) return;
+        const next = Boolean(enabled);
+        this._diagTimings.lastOpenMs = null;
+        this._diagTimings.lastParseMs = null;
+        this._diagTimings.lastRelayoutMs = null;
+        this._diagTimings.lastGoToMs = null;
+
+        this._diagnosticsEnabled = next;
+        this.slots?.setDiagnosticsEnabled?.(next);
+        for (const extFrame of this._externalFrames) {
+            if (extFrame && !extFrame.isDestroyed && !extFrame.isBaseline) {
+                extFrame.setDiagnosticsEnabled?.(next);
+            }
+        }
+    }
+
+    /**
+     * 현재 엔진 내부 리소스(프레임·타이머·Blob URL·옵저버·슬롯 토큰·구간 타이밍) 스냅샷을 읽기 전용으로 반환합니다.
+     * - 평소 diagnostics OFF 상태에서도 호출 시점의 라이브 객체 크기만 조회하므로 상시 부하가 없습니다.
+     * @returns {Object}
+     */
+    getDiagnosticsSnapshot() {
+        const slotSnap = this.slots?.getDiagnosticsSnapshot?.() || null;
+        const resolverStats = (typeof this.book?.resolver?.getStats === 'function')
+            ? this.book.resolver.getStats()
+            : null;
+
+        let listenerCount = 0;
+        this._eventListeners.forEach((set) => {
+            listenerCount += set.size;
+        });
+
+        let frameBlobCount = 0;
+        let frameTimerCount = 0;
+        const inspectFrame = (fSnap) => {
+            if (!fSnap || fSnap.isDestroyed) return;
+            if (fSnap.hasBlobUrl) frameBlobCount++;
+            if (fSnap.hasNativeScrollTimer) frameTimerCount++;
+            if (fSnap.hasLateImageTimer) frameTimerCount++;
+        };
+        if (slotSnap?.frames) {
+            inspectFrame(slotSnap.frames.prev);
+            inspectFrame(slotSnap.frames.current);
+            inspectFrame(slotSnap.frames.next);
+        }
+        for (const extFrame of this._externalFrames) {
+            if (extFrame && !extFrame.isDestroyed) {
+                inspectFrame(extFrame.getDiagnosticsSnapshot?.());
+            }
+        }
+
+        const domIframeCount = (this.container && typeof this.container.querySelectorAll === 'function')
+            ? this.container.querySelectorAll('iframe.ewb-chapter-frame').length
+            : 0;
+
+        const activeTimerCount = (this._resizeTimer ? 1 : 0)
+            + (slotSnap?.activeTimerCount || 0)
+            + frameTimerCount;
+
+        const resolverBlobCount = resolverStats ? Number(resolverStats.totalBlobCount || 0) : 0;
+        const activeBlobUrlCount = resolverBlobCount + frameBlobCount;
+
+        return {
+            enabled: this._diagnosticsEnabled,
+            state: this.state,
+            isDestroyed: this._isDestroyed,
+            isSuspended: this._isSuspended,
+            openToken: this._openToken,
+            installedModCount: this._installedMods.length,
+            eventListenerCount: listenerCount,
+            externalFrameCount: this._externalFrames.size,
+            domIframeCount,
+            hasResizeObserver: Boolean(this._resizeObserver),
+            hasResizeTimer: Boolean(this._resizeTimer),
+            ownsBookResources: this._ownsBookResources,
+            resolverStats,
+            slots: slotSnap,
+            activeTimerCount,
+            activeBlobUrlCount,
+            timings: this._diagnosticsEnabled ? { ...this._diagTimings } : null
+        };
     }
 
     /**
@@ -498,7 +617,7 @@ export class EwbEngine {
     }
 
     /**
-     * 표준 이벤트 리스너 등록 ('load' | 'relocate' | 'chapterChange' | 'stateChange' | 'error')
+     * 표준 이벤트 리스너 등록 ('load' | 'relocate' | 'chapterChange' | 'stateChange' | 'diagnostics' | 'error')
      * @param {string} eventName
      * @param {Function} listener
      * @returns {() => void} 구독 해제 함수
@@ -549,6 +668,13 @@ export class EwbEngine {
         if (this._isDestroyed) throw new Error('[EwbEngine] Cannot open on destroyed engine');
 
         const token = ++this._openToken;
+        const tOpenStart = this._diagnosticsEnabled ? performance.now() : 0;
+        const isPreParsedBook = Boolean(source && typeof source === 'object' && Array.isArray(source.sections) && !(source instanceof Blob));
+
+        if (this._diagnosticsEnabled) {
+            this._emitDiagnostics('engine', { kind: 'open:start', token, isPreParsed: isPreParsedBook });
+        }
+
         this._setState(EngineState.OPENING);
         this._chapterMediaCache.clear();
 
@@ -564,7 +690,6 @@ export class EwbEngine {
         this.book = null;
         this._ownsBookResources = false;
 
-        const isPreParsedBook = Boolean(source && typeof source === 'object' && Array.isArray(source.sections) && !(source instanceof Blob));
         let parsedBook = null;
         let ownsParsed = false;
 
@@ -572,14 +697,24 @@ export class EwbEngine {
             if (isPreParsedBook) {
                 parsedBook = source;
                 ownsParsed = false;
+                if (this._diagnosticsEnabled) {
+                    this._diagTimings.lastParseMs = 0;
+                }
             } else {
+                const tParseStart = this._diagnosticsEnabled ? performance.now() : 0;
                 parsedBook = await this.parser.parse(source);
                 ownsParsed = true;
+                if (this._diagnosticsEnabled) {
+                    this._diagTimings.lastParseMs = Number((performance.now() - tParseStart).toFixed(1));
+                }
             }
 
             if (this._isDestroyed || token !== this._openToken) {
                 if (ownsParsed && typeof parsedBook?.dispose === 'function') {
                     try { parsedBook.dispose(); } catch (e) {}
+                }
+                if (!this._isDestroyed && this._diagnosticsEnabled) {
+                    this._emitDiagnostics('engine', { kind: 'open:cancelled', token, stage: 'afterParse' });
                 }
                 return null;
             }
@@ -594,9 +729,15 @@ export class EwbEngine {
                     this.book = null;
                     this._ownsBookResources = false;
                 }
+                if (!this._isDestroyed && this._diagnosticsEnabled) {
+                    this._emitDiagnostics('engine', { kind: 'open:cancelled', token, stage: 'afterHook' });
+                }
                 return null;
             }
             if (this._isSuspended) {
+                if (this._diagnosticsEnabled) {
+                    this._emitDiagnostics('engine', { kind: 'open:cancelled', token, stage: 'suspended' });
+                }
                 return this.book;
             }
             this._setState(EngineState.READY);
@@ -604,14 +745,37 @@ export class EwbEngine {
             if (options.autoMount !== false) {
                 await this.goTo(options.initialLocation ?? 0, { behavior: 'instant', source: 'open' });
                 if (this._isDestroyed || token !== this._openToken || this._isSuspended) {
+                    if (!this._isDestroyed && this._diagnosticsEnabled) {
+                        this._emitDiagnostics('engine', { kind: 'open:cancelled', token, stage: 'afterGoTo' });
+                    }
                     return null;
                 }
                 this._setState(EngineState.ACTIVE);
             }
 
+            if (this._diagnosticsEnabled) {
+                const totalMs = Number((performance.now() - tOpenStart).toFixed(1));
+                this._diagTimings.lastOpenMs = totalMs;
+                this._emitDiagnostics('engine', {
+                    kind: 'open:done',
+                    token,
+                    parseMs: this._diagTimings.lastParseMs,
+                    durationMs: totalMs,
+                    autoMount: options.autoMount !== false
+                });
+            }
+
             return this.book;
         } catch (err) {
             if (!this._isDestroyed && token === this._openToken) {
+                if (this._diagnosticsEnabled) {
+                    this._emitDiagnostics('engine', {
+                        kind: 'open:error',
+                        token,
+                        message: err?.message || 'open failed',
+                        durationMs: Number((performance.now() - tOpenStart).toFixed(1))
+                    });
+                }
                 this._chapterMediaCache.clear();
                 this.slots?.cancelAllPending?.();
                 if (ownsParsed && typeof parsedBook?.dispose === 'function') {
@@ -744,6 +908,8 @@ export class EwbEngine {
     async goTo(target, options = {}) {
         if (this._isDestroyed || !this.book) return null;
 
+        const tGoToStart = this._diagnosticsEnabled ? performance.now() : 0;
+
         if (this.state === EngineState.SUSPENDED || this._isSuspended) {
             this._setState(EngineState.READY);
         }
@@ -813,7 +979,11 @@ export class EwbEngine {
         frame.syncViewportClipMask({ enabled: behavior !== 'smooth' });
         this._setState(EngineState.ACTIVE);
         this._emit('load', { spineIndex: frame.spineIndex, doc: frame.doc, frame });
-        return this._emitRelocate('goTo', source);
+        const loc = this._emitRelocate('goTo', source);
+        if (this._diagnosticsEnabled) {
+            this._diagTimings.lastGoToMs = Number((performance.now() - tGoToStart).toFixed(1));
+        }
+        return loc;
     }
 
     /** @private */
@@ -1117,6 +1287,13 @@ export class EwbEngine {
      */
     relayout(options = {}) {
         if (this._isDestroyed || this._isSuspended) return;
+        const diagActive = this._diagnosticsEnabled;
+        const relayoutSource = options?.source || 'relayout';
+        const tRelayoutStart = diagActive ? performance.now() : 0;
+        if (diagActive) {
+            this._emitDiagnostics('engine', { kind: 'relayout:start', source: relayoutSource });
+        }
+
         const frame = this.slots.getCurrentFrame();
         let anchorRange = null;
 
@@ -1139,13 +1316,32 @@ export class EwbEngine {
             try { anchorRange.detach(); } catch (e) {}
         }
 
-        this.hookBus.emitSync('onRelayout', {
-            spineIndex: this.slots.getCurrentFrame()?.spineIndex ?? 0,
+        const activeSpineIndex = this.slots.getCurrentFrame()?.spineIndex ?? 0;
+        const relayoutMs = diagActive ? Number((performance.now() - tRelayoutStart).toFixed(1)) : null;
+        if (diagActive) {
+            this._diagTimings.lastRelayoutMs = relayoutMs;
+        }
+
+        const relayoutPayload = {
+            spineIndex: activeSpineIndex,
             metrics: this.getViewportMetrics(),
             layoutOptions: this.getLayoutOptions()
-        }, { stopOnHandled: false });
+        };
+        if (diagActive) {
+            relayoutPayload.durationMs = relayoutMs;
+        }
+        this.hookBus.emitSync('onRelayout', relayoutPayload, { stopOnHandled: false });
 
-        this._emitRelocate('relayout', options?.source || 'relayout');
+        if (diagActive) {
+            this._emitDiagnostics('engine', {
+                kind: 'relayout:done',
+                source: relayoutSource,
+                spineIndex: activeSpineIndex,
+                durationMs: relayoutMs
+            });
+        }
+
+        this._emitRelocate('relayout', relayoutSource);
     }
 
     /**

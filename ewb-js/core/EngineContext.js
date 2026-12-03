@@ -4,6 +4,7 @@
  * - 🧩 [API 레지스트리] registerApi / getApi로 추후 기능 확장 시 공식 API를 안전하게 추가·공유
  * - 🎨 [테마 & 컨테이너 개방] setTheme/getTheme 및 getContainer() 제공으로 외부 테마/HUD 모드 구현 지원
  * - 🔬 [순수 관측·비교 API] getLayoutSnapshot() 및 measurePureBaseline() 제공으로 코어 조판 비간섭 비교 계측 지원
+ * - 📡 [온디맨드 진단 계약] isDiagnosticsEnabled / setDiagnosticsEnabled / getDiagnosticsSnapshot 개방
  * - 🖼️ [이미지 스냅 맵 조회] hasChapterMedia() 및 getScrolledSnapMap() 제공으로 이미지 포함 챕터 사전 계산 여부 관측
  * - 📐 [개방형 좌표/프레임/CFI/잘림 계측] 가시 라인 측정, 잘림 실측, 검색, CFI 코덱, 슬롯 순회 및 추적형 ChapterFrame 팩토리 개방
  * 파일 경로: web/ewb-js/core/EngineContext.js
@@ -49,7 +50,7 @@ export class EngineContext {
         this._hookBus.off(hookName, handler);
     }
 
-    /** 엔진 표준 이벤트를 구독합니다. ('load', 'relocate', 'chapterChange', 'stateChange') */
+    /** 엔진 표준 이벤트를 구독합니다. ('load', 'relocate', 'chapterChange', 'stateChange', 'diagnostics') */
     onEvent(eventName, listener) {
         return this._engine.on(eventName, listener);
     }
@@ -190,8 +191,32 @@ export class EngineContext {
     getThemeCss() { return this._engine?.getThemeCss?.() || ''; }
 
     // =========================================================================
-    // 4. CFI 인코딩·디코딩 & DOM · 라인 좌표 · 잘림 계측 · 독립 프레임 확장 API
+    // 4. CFI 인코딩·디코딩 & DOM · 라인 좌표 · 잘림 계측 · 온디맨드 진단 API
     // =========================================================================
+
+    /**
+     * 현재 엔진의 온디맨드 진단 계측 활성화 여부를 반환합니다.
+     * @returns {boolean}
+     */
+    isDiagnosticsEnabled() {
+        return Boolean(this._engine?.isDiagnosticsEnabled?.());
+    }
+
+    /**
+     * 엔진의 온디맨드 진단 계측 모드를 ON/OFF 전환합니다.
+     * @param {boolean} enabled
+     */
+    setDiagnosticsEnabled(enabled) {
+        this._engine?.setDiagnosticsEnabled?.(enabled);
+    }
+
+    /**
+     * 엔진 내부 프레임·타이머·Blob URL·토큰 경합 카운터 스냅샷을 읽기 전용으로 조회합니다.
+     * @returns {Object|null}
+     */
+    getDiagnosticsSnapshot() {
+        return this._engine?.getDiagnosticsSnapshot?.() || null;
+    }
 
     /**
      * DOM Range로부터 표준 EPUB CFI 문자열을 생성합니다.
@@ -297,7 +322,8 @@ export class EngineContext {
             container: this._engine.container,
             hookBus: null,
             logger: null,
-            isBaseline: true
+            isBaseline: true,
+            diagnostics: false
         });
         this._engine._trackExternalFrame?.(baselineFrame);
 
@@ -368,7 +394,8 @@ export class EngineContext {
             href: sections?.[spineIndex]?.href || '',
             container: this._engine.container,
             hookBus: this._hookBus,
-            logger: this._logger
+            logger: this._logger,
+            diagnostics: Boolean(this._engine.isDiagnosticsEnabled?.())
         });
         this._engine._trackExternalFrame?.(frame);
         return frame;

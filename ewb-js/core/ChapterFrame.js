@@ -6,6 +6,7 @@
  * - 🎨 [테마 계층 분리] 코어 조판(#ewb-core-layout-style) / 사용자 스타일(#ewb-user-style) / 테마(#ewb-theme-style) 독립 주입
  * - 📱 [네이티브 스크롤 중계] scrolled 모드 시 iframe 네이티브 스크롤 허용 및 정착(140ms) 후 1회 onNativeScrollEnd 발행
  * - 🔬 [순수 조판 추적] 1차(폰트·정착 전) ➔ 최종 조판·relayout 스냅샷 비교 및 활성/프리로드 그룹 분리 출력
+ * - 📡 [온디맨드 진단 계약] diagnostics 활성 시에만 마운트 4구간 타이밍 계측 및 타이머/Blob/Abort 스냅샷 제공
  * - 📐 [스냅샷 관측 API] getLayoutSnapshot()으로 ewb 로거 OFF 상태에서도 현재 조판 스냅샷 읽기 전용 제공
  * - 🔬 [잘림·문단 계측 & 하단 마스킹] getClippingMetrics() 및 scrolled 스냅 맵 O(1) / 최하단 5줄 이내 교차 줄 clip-path 보정 제공
  * - 🔗 [내부 앵커 중계] 문서 내 <a href>/<area href> 클릭 시 onLinkClick 훅 발행으로 커스텀/기본 내비게이션 연동
@@ -127,14 +128,16 @@ export class ChapterFrame {
      * @param {Object|null} [options.hookBus=null] - HookBus 중계소 인스턴스
      * @param {Object|null} [options.logger=null] - EngineLogger 또는 child 로거
      * @param {boolean} [options.isBaseline=false] - 순수 엔진 Baseline 계측용 임시 프레임 여부
+     * @param {boolean} [options.diagnostics=false] - 온디맨드 진단 계측 활성 여부
      */
-    constructor({ spineIndex, href = '', container, hookBus = null, logger = null, isBaseline = false } = {}) {
+    constructor({ spineIndex, href = '', container, hookBus = null, logger = null, isBaseline = false, diagnostics = false } = {}) {
         this.spineIndex = Number(spineIndex ?? 0);
         this.href = href;
         this.container = container;
         this.hookBus = hookBus;
         this.logger = logger;
         this.isBaseline = Boolean(isBaseline);
+        this._diagnosticsEnabled = Boolean(diagnostics);
 
         this.state = FrameState.IDLE;
         this.isActive = false;
@@ -164,6 +167,39 @@ export class ChapterFrame {
         this._layoutLogChannel = null;
         this._initialLayoutSnapshot = null;
         this._lastLayoutSnapshot = null;
+        this._lastMountTimings = null;
+    }
+
+    /**
+     * 프레임의 온디맨드 진단 계측 모드를 전환합니다.
+     * @param {boolean} enabled
+     */
+    setDiagnosticsEnabled(enabled) {
+        this._diagnosticsEnabled = Boolean(enabled);
+        if (!this._diagnosticsEnabled) {
+            this._lastMountTimings = null;
+        }
+    }
+
+    /**
+     * 현재 프레임의 상태·DOM·Blob URL·내부 타이머·구간 타이밍 스냅샷을 읽기 전용으로 반환합니다.
+     * @returns {Object}
+     */
+    getDiagnosticsSnapshot() {
+        return {
+            spineIndex: this.spineIndex,
+            state: this.state,
+            isActive: this.isActive,
+            isDestroyed: this.isDestroyed,
+            isBaseline: this.isBaseline,
+            hasBlobUrl: Boolean(this._blobUrl),
+            hasIframe: Boolean(this.iframe),
+            hasDoc: Boolean(this.doc),
+            hasNativeScrollTimer: Boolean(this._nativeScrollSettleTimer),
+            hasLateImageTimer: Boolean(this._lateImageSpacerTimer),
+            abortSignalAborted: Boolean(this._abortController?.signal?.aborted),
+            lastMountTimings: this._lastMountTimings ? { ...this._lastMountTimings } : null
+        };
     }
 
     /**
@@ -204,6 +240,13 @@ export class ChapterFrame {
      * @private
      */
     async _executeMountPipeline(token, htmlSource, layoutOptions, initialPosition) {
+        const measureDiag = this._diagnosticsEnabled && !this.isBaseline;
+        const tMountStart = measureDiag ? performance.now() : 0;
+        let fetchTransformMs = 0;
+        let iframeLoadMs = 0;
+        let fontImgWaitMs = 0;
+        let layoutMs = 0;
+
         try {
             this.state = FrameState.MOUNTING;
 
@@ -219,8 +262,12 @@ export class ChapterFrame {
                 });
                 if (!this._isValidMount(token)) return this;
             }
+            if (measureDiag) {
+                fetchTransformMs = Number((performance.now() - tMountStart).toFixed(1));
+            }
 
             // 2. 실측 크기 기반 iframe 생성 (display: none 금지)
+            const tLoadStart = measureDiag ? performance.now() : 0;
             const initialMetrics = calculateLayoutMetrics(this._lastLayoutOptions);
             this._createIframeElement(initialMetrics, this._lastLayoutOptions);
 
@@ -248,6 +295,9 @@ export class ChapterFrame {
 
             if (!this.doc || !this.doc.body) {
                 throw new Error(`ChapterFrame(${this.spineIndex}) failed to acquire iframe document`);
+            }
+            if (measureDiag) {
+                iframeLoadMs = Number((performance.now() - tLoadStart).toFixed(1));
             }
 
             // 4. 사용자 스타일, 테마 스타일, 내부 링크 클릭 중계, 네이티브 스크롤 감지 및 onFrameMount 훅 주입
@@ -282,13 +332,18 @@ export class ChapterFrame {
             this._initialLayoutSnapshot = captureLayoutSnapshot(this, 'initial_pre_font', this.logger);
 
             // 6. 웹폰트 및 이미지 디코딩 완료 대기 (안전 타임아웃 포함)
+            const tWaitStart = measureDiag ? performance.now() : 0;
             await this._waitForFontsAndImages(token);
             if (!this._isValidMount(token)) return this;
 
             // 7. 페인트 안정화 후 최신 레이아웃 옵션으로 박스·Spacer·스냅 맵·페이지 수 최종 재확정
             await waitTwoFrames(this.iframe.contentWindow || window);
             if (!this._isValidMount(token)) return this;
+            if (measureDiag) {
+                fontImgWaitMs = Number((performance.now() - tWaitStart).toFixed(1));
+            }
 
+            const tLayoutStart = measureDiag ? performance.now() : 0;
             const finalOptions = this._lastLayoutOptions;
             const finalMetrics = calculateLayoutMetrics(finalOptions);
             this._applyIframeBoxStyles(this.iframe, finalMetrics, finalOptions);
@@ -303,12 +358,28 @@ export class ChapterFrame {
             }
             this.syncViewportClipMask({ enabled: true });
 
+            if (measureDiag) {
+                layoutMs = Number((performance.now() - tLayoutStart).toFixed(1));
+            }
+
             this.state = FrameState.READY;
             this._isMountingPipeline = false;
 
             const finalSnapshot = captureLayoutSnapshot(this, 'final_settled', this.logger);
             const bufferedLogs = this._layoutLogChannel?.drain?.() || [];
             this._lastLayoutSnapshot = finalSnapshot;
+
+            let mountTimings = null;
+            if (measureDiag) {
+                mountTimings = {
+                    fetchTransformMs,
+                    iframeLoadMs,
+                    fontImgWaitMs,
+                    layoutMs,
+                    totalMountMs: Number((performance.now() - tMountStart).toFixed(1))
+                };
+                this._lastMountTimings = mountTimings;
+            }
 
             if (this.isActive) {
                 this.logger?.trace?.({
@@ -330,13 +401,17 @@ export class ChapterFrame {
             });
 
             if (this.hookBus && typeof this.hookBus.emitAsync === 'function') {
-                await this.hookBus.emitAsync('onFrameReady', {
+                const readyPayload = {
                     spineIndex: this.spineIndex,
                     href: this.href,
                     doc: this.doc,
                     frame: this,
                     pagination: this.getMetrics()
-                }, { stopOnHandled: false });
+                };
+                if (mountTimings) {
+                    readyPayload.timings = mountTimings;
+                }
+                await this.hookBus.emitAsync('onFrameReady', readyPayload, { stopOnHandled: false });
             }
 
             return this;
@@ -1247,5 +1322,6 @@ export class ChapterFrame {
         this._layoutLogChannel = null;
         this._initialLayoutSnapshot = null;
         this._lastLayoutSnapshot = null;
+        this._lastMountTimings = null;
     }
 }

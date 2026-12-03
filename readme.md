@@ -15,8 +15,9 @@
   - `scrolled` 모드: 가용 높이 기반 정수 줄 높이 스냅, 상단 소형 빈 줄 스킵(`skipLeadingBlankLines`), 하단 걸침 줄 `clip-path` 마스킹(이미지 상단 화면 하단 마스킹 및 표 셀 등 반 줄 어긋난 교차 줄 최하단 5줄 이내 동시 마스킹·위쪽 온전한 줄 보호 포함), 이미지 포함 챕터 마운트/프리로드 시 사전 페이지 경계 맵(`mediaSnapMap`, 기본 `true`) 산출로 이미지 2페이지 걸침 연속 흐름을 허용하면서 상·하단 글자 잘림 차단 및 대칭 `prev/next` 스냅, `prevPage` 시 상단 이미지 구간 `topOffset` 오차 방어, 텍스트 및 비텍스트 말미 요소(`hr`, `audio[controls]`, `iframe`, `object`, `embed`) 실측 기반 정수배 End Spacer 마감, 네이티브 스크롤 140ms 정착 동기화(`onNativeScrollEnd`), UTF-16 서로게이트 경계 보호 및 `display: contents` 래퍼 라인 수집 지원
 - **스타일·테마 3계층 분리**: 코어 레이아웃(`#ewb-core-layout-style`), 사용자 타이포그래피(`#ewb-user-style`), 색상 테마(`#ewb-theme-style`)가 분리되어 `setTheme()` 호출 시 재조판 없이 0ms 색상 전환이 가능합니다. `getThemeCss()`는 테이블·코드·루비 등 폭넓은 인라인 요소 색상 상속과 블록 배경 투명화를 제공하며 `.tts-reading-highlight` 및 `.ewb-recovery-placeholder` 배경은 보호합니다.
 - **입력 출처(`source`) 전파 계약**: 이동·스크롤·재조판 API가 선택적 `source` 식별자(`'keyboard'`, `'mouseWheel'`, `'touchTap'`, `'touchScroll'`, `'nativeTouch'`, `'gamepad'`, `'autoScroll'`, `'tts'` 등)를 수용해 엔진 추적 로그와 `relocate` / `onRelocate` payload에 `trigger` + `source`를 일관 전달합니다. `scrollByPixels()`는 고빈도 연속 스크롤 부하를 줄이기 위한 선택적 `silentRelocate` 옵션도 지원합니다.
+- **온디맨드 진단 계측 계약 (`diagnostics`, `getDiagnosticsSnapshot`)**: `diagnostics: false`(기본) 시 오버헤드 0%를 유지하면서, 디버그/진단 모드 시 `setDiagnosticsEnabled(true)`로 전환해 프레임 마운트 4구간 타이밍(`onFrameReady.timings`), 재조판 소요시간(`onRelayout.durationMs`), 슬롯 토큰 경합 카운터, 활성 Blob/타이머/`iframe` 개수를 즉시 실측·조회할 수 있는 진단 스냅샷과 `'diagnostics'` 이벤트를 제공합니다.
 - **Mod/Plugin 확장 아키텍처 (`HookBus`, `EngineContext`)**: 12개 라이프사이클 훅(`priority` 정렬 및 인터셉트 지원), `registerApi()` / `getApi()` 공용 API 레지스트리 및 순수 기준 비교 계측(`getLayoutSnapshot()`, `measurePureBaseline()`)을 제공합니다.
-- **EPUB 2.0 / 3.0 표준 파싱, 리소스 보안 정책 & 자동 GC (`ZipReader`, `EpubParser`, `ResourceResolver`)**: `fflate` 기반 ZIP 해제, `container.xml` → `OPF` → `Nav`/`NCX` 파싱(EPUB 3 네임스페이스·중첩 `<ol>` 및 NCX 부모 `<navLabel>` 우선 탐색 포함), HTML5 폴백 시 `html[xmlns]` 정리, DRM 및 손상 `encryption.xml` 구분(`DRM_PROTECTED` / `MALFORMED_ENCRYPTION_XML`), CSS `@import`/`url()`·`srcset`·SVG 참조의 재귀 Blob 치환, 위험 스킴(`javascript:`, `vbscript:`, 위험 `data:`) 상시 차단, 선택적 외부 URL 차단(`blockExternalUrls`)·누락 리소스 안전 정리(`handleMissingResources`)·미해결 알림(`onUnresolvedResource`, `<style>`/`[style]` 통계 포함), 비-Blob 검색용 원시 HTML 로드(`loadChapterRawHtml()`) 및 `destroy()` 시 일괄 `URL.revokeObjectURL()` 정리를 수행합니다.
+- **EPUB 2.0 / 3.0 표준 파싱, 리소스 보안 정책 & 자동 GC (`ZipReader`, `EpubParser`, `ResourceResolver`)**: `fflate` 기반 ZIP 해제, `container.xml` → `OPF` → `Nav`/`NCX` 파싱(EPUB 3 네임스페이스·중첩 `<ol>` 및 NCX 부모 `<navLabel>` 우선 탐색 포함), HTML5 폴백 시 `html[xmlns]` 정리, DRM 및 손상 `encryption.xml` 구분(`DRM_PROTECTED` / `MALFORMED_ENCRYPTION_XML`), CSS `@import`/`url()`·`srcset`·SVG 참조의 재귀 Blob 치환, 위험 스킴(`javascript:`, `vbscript:`, 위험 `data:`) 상시 차단, 선택적 외부 URL 차단(`blockExternalUrls`)·누락 리소스 안전 정리(`handleMissingResources`)·미해결 알림(`onUnresolvedResource`, `<style>`/`[style]` 통계 포함), 비-Blob 검색용 원시 HTML 로드(`loadChapterRawHtml()`), `ResourceResolver.getStats()`를 통한 실시간 Blob URL 캐시 통계 확인 및 `destroy()` 시 일괄 `URL.revokeObjectURL()` 정리를 수행합니다.
 - **표준 EPUB CFI 코덱 (`CfiCodec`)**: 단일 점 CFI, 2분할/3분할 범위 CFI 인코딩·디코딩(대괄호·`^` 이스케이프 및 `:offset[;s=b]`·`@x:y` 어서션 호환), `[id]` 힌트 기반 DOM Range 복원, `ELEMENT_NODE` 경계 정규화, 엔진/조판 주입 노드 제외 및 연속 형제 텍스트 노드 누적 오프셋 보정, 시작점 비교 헬퍼(`compareCfiStart`, `isSameCfiStart`)를 지원합니다.
 - **Foliate 호환 브릿지 (`FoliateCompatView`)**: 기존 `foliate-view` 호출 코드에서 점진적으로 전환할 수 있도록 `flow`/`max-column-count`/`margin`/`max-inline-size` 속성 및 `disconnectedCallback()` 자동 정리까지 지원하는 `<ewb-compat-view>` Web Component 어댑터를 기본 내장합니다.
 
@@ -143,6 +144,7 @@
 - `skipLeadingBlankLines` (`boolean`, 기본값 `false`): `scrolled` 모드 페이지 이동 시 상단 소형 빈 줄(2.5줄 이하) 자동 스킵 여부
 - `mediaSnapMap` (`boolean`, 기본값 `true`): `scrolled` 모드에서 이미지 포함 챕터 마운트/프리로드 완료 시 사전 페이지 경계 스냅 맵(`buildScrolledSnapMap`) 계산 활성 여부 (`false` 지정 시 기존 동적 스냅 경로 사용)
 - `autoResize` (`boolean`, 기본값 `true`): 컨테이너 `ResizeObserver`의 150ms 디바운스 자동 `relayout()` 활성 여부 (외부 뷰포트 관리자를 사용할 때는 `false`로 설정 가능)
+- `diagnostics` (`boolean`, 기본값 `false`): 온디맨드 진단 계측 활성 여부 (`true` 시 `open`/`relayout` 구간 소요시간 측정, 슬롯 경합 카운터 집계 및 `'diagnostics'` 이벤트 발행)
 - `fontSize` (`number`, 기본값 `16`): 기본 글자 크기 (`px`)
 - `lineHeight` (`number`, 기본값 `1.4`): 기본 줄간격 배수
 - `margins` (`{ top, bottom, left, right }`, 기본값 `{ 40, 40, 48, 48 }`): 4방향 여백 (`px`)
@@ -213,7 +215,7 @@
 
     engine.setUserCss('p { text-indent: 1em; margin-bottom: 12px; }');
 
-### 본문 검색 · 위치 조회 · 자원 정리
+### 본문 검색 · 위치 조회 · 온디맨드 진단 & 자원 정리
 
     // 전체 도서 비동기 검색 (비-Blob 원시 HTML 기반 · 챕터 내 다중 매칭 지원)
     for await (const hit of engine.search('검색어')) {
@@ -229,6 +231,12 @@
     const clip = engine.getClippingMetrics();
     const hasMedia = engine.hasChapterMedia();
     const snapMap = engine.getScrolledSnapMap();
+
+    // 온디맨드 진단 모드 전환 및 내부 리소스·타이머·Blob 스냅샷 실시간 조회
+    engine.setDiagnosticsEnabled(true);
+    const diagSnapshot = engine.getDiagnosticsSnapshot();
+    console.log('활성 타이머 수:', diagSnapshot.activeTimerCount);
+    console.log('활성 Blob URL 수:', diagSnapshot.activeBlobUrlCount);
 
     // 절전(SUSPENDED) 전환 시 인접 프리로드 중단·대기 슬롯 해제 및 복귀 재개
     engine.suspend();
@@ -250,13 +258,14 @@
                 return html;
             }, { priority: 50 });
 
-            const offReady = ctx.onHook('onFrameReady', ({ spineIndex, doc }) => {
+            const offReady = ctx.onHook('onFrameReady', ({ spineIndex, doc, timings }) => {
                 const firstLine = ctx.getFirstVisibleLine();
-                console.log('준비 완료:', spineIndex, firstLine?.text);
+                console.log('준비 완료:', spineIndex, firstLine?.text, timings?.totalMountMs);
             });
 
             ctx.registerApi('sample', {
-                getStatus: () => ctx.getState()
+                getStatus: () => ctx.getState(),
+                getSnapshot: () => ctx.getDiagnosticsSnapshot()
             });
 
             return () => {
@@ -273,12 +282,12 @@
 - `onAfterParse` (비동기 브로드캐스트): `{ book, engine }` — 파싱 완료 직후 1회
 - `onTransformHtml` (비동기 순차 변환): `(html, { spineIndex, href, frame }) => string` — HTML 마운트 전 정제 파이프라인
 - `onFrameMount` (비동기 브로드캐스트): `{ spineIndex, href, doc, frame }` — iframe DOM 획득 직후, 1차 조판 전
-- `onFrameReady` (비동기 브로드캐스트): `{ spineIndex, href, doc, frame, pagination }` — 웹폰트·이미지·Spacer 완료 후
+- `onFrameReady` (비동기 브로드캐스트): `{ spineIndex, href, doc, frame, pagination, timings? }` — 웹폰트·이미지·Spacer 완료 후 (`diagnostics: true` 시 마운트 4구간 타이밍 포함)
 - `onBoundaryReached` (비동기 인터셉트): `{ direction, currentIndex, targetIndex, currentFrame }` — `{ handled: true }` 반환 시 기본 챕터 전환 중단(전환 메서드 `null` 반환으로 거짓 전환 이벤트 차단)
 - `onLinkClick` (동기 인터셉트): `{ spineIndex, chapterHref, href, anchor, isExternal, event, doc, frame }` — `<a href>` 및 `<area href>` 대상, 프로토콜 상대(`//`)·`sms:`·`ftp:` 포함, 코어 기본 핸들러는 `priority: 999`
 - `onNativeScrollEnd` (동기 브로드캐스트): `{ spineIndex, frame }` — `scrolled` 모드 네이티브 스크롤 정착(140ms) 후 1회 발행 (코어 기본 핸들러 `priority: 999`가 `trigger: 'nativeScroll'`, `source: 'nativeTouch'`로 `relocate` 발행)
 - `onRelocate` (동기 브로드캐스트): `{ ...location, trigger, source }` — 이동·스크롤 정착·재조판마다 실행
-- `onRelayout` (동기 브로드캐스트): `{ spineIndex, metrics, layoutOptions }` — `relayout()` 직후 실행
+- `onRelayout` (동기 브로드캐스트): `{ spineIndex, metrics, layoutOptions, durationMs? }` — `relayout()` 직후 실행 (`diagnostics: true` 시 소요시간 포함)
 - `onThemeChange` (동기 브로드캐스트): `{ theme, themeCss }` — `setTheme()` 호출 시 실행
 - `onFrameDestroy` (동기 브로드캐스트): `{ spineIndex, href, doc, frame }` — 프레임 해제 직전 실행
 - `onDestroy` (동기 브로드캐스트): `{ engine }` — `engine.destroy()` 호출 시 실행

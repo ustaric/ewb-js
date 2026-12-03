@@ -6,6 +6,7 @@
  * - ⏸️ [절전 프리로드 중단/재개] pausePreload() 시 프리로드 예약·진행 중단 및 대기 슬롯(prev/next) 일괄 해제, resumePreload()로 재개
  * - 🛡️ [연타·레이스 방어] _transitionToken 전환 락 격리, _sessionToken 세대 대조, _promotingFrame 보호, FAILED 프레임 재사용 차단
  * - 🧹 [슬라이딩 GC] 지나간 원거리 슬롯(현재±2 이상)은 유휴 시간에 안전 해제해 메모리 3챕터 이하 유지
+ * - 🔬 [온디맨드 진단 스냅샷] diagnostics 활성 시에만 토큰 경합·프리로드 실패 카운터 기록, OFF 시 Pull 스냅샷 외 오버헤드 0%
  * - 📋 [슬롯/프리로드 추적] setSlotMode, mountChapter, moveChapter, pausePreload, resumePreload, scheduleAdjacentPreload 전 구간 4대 컨텍스트 trace 탑재
  * 파일 경로: web/ewb-js/core/SlotController.js
  * @module ewb-js/core/SlotController
@@ -27,6 +28,8 @@ export class SlotController {
      * @param {() => Object} options.getLayoutOptions - 현재 레이아웃 설정 조회기
      * @param {() => string} options.getUserCss - 현재 사용자 스타일 CSS 조회기
      * @param {() => boolean} [options.canPreload] - 프리로드 파이프라인 실행 허용 여부 조회기
+     * @param {boolean} [options.diagnostics=false] - 온디맨드 진단 모드 활성 여부
+     * @param {(payload: Object) => void|null} [options.onDiagnosticsEvent=null] - 진단 이벤트 중계 콜백
      * @param {Object|null} [options.hookBus=null] - HookBus 중계소
      * @param {Object|null} [options.logger=null] - EngineLogger 또는 child 로거
      */
@@ -41,6 +44,17 @@ export class SlotController {
         this.canPreload = typeof options.canPreload === 'function' ? options.canPreload : (() => true);
         this.hookBus = options.hookBus || null;
         this.logger = options.logger || null;
+
+        this._diagnosticsEnabled = Boolean(options.diagnostics);
+        this._onDiagnosticsEvent = typeof options.onDiagnosticsEvent === 'function'
+            ? options.onDiagnosticsEvent
+            : null;
+        this._diagCounters = {
+            staleSessionDrops: 0,
+            stalePreloadAborts: 0,
+            transitionLockSkips: 0,
+            preloadFailCount: 0
+        };
 
         /** @type {ChapterFrame|null} */
         this.prevFrame = null;
@@ -57,6 +71,74 @@ export class SlotController {
         this._isIdleCallback = false;
         this._isTransitioning = false;
         this._isDestroyed = false;
+    }
+
+    /**
+     * 진단 모드 활성 시에만 내부 슬롯 경합 카운터 및 진단 이벤트를 기록합니다.
+     * @param {string} kind
+     * @param {Object} [detail={}]
+     * @private
+     */
+    _emitDiag(kind, detail = {}) {
+        if (!this._diagnosticsEnabled) return;
+        if (kind === 'staleSessionDrop') this._diagCounters.staleSessionDrops++;
+        else if (kind === 'stalePreloadAbort') this._diagCounters.stalePreloadAborts++;
+        else if (kind === 'transitionLockSkip') this._diagCounters.transitionLockSkips++;
+        else if (kind === 'preloadFail') this._diagCounters.preloadFailCount++;
+
+        if (this._onDiagnosticsEvent) {
+            try {
+                this._onDiagnosticsEvent({ kind, ...detail });
+            } catch (e) {}
+        }
+    }
+
+    /**
+     * 슬롯 컨트롤러 및 보유 프레임의 온디맨드 진단 모드를 전환합니다.
+     * @param {boolean} enabled
+     */
+    setDiagnosticsEnabled(enabled) {
+        const next = Boolean(enabled);
+        if (next && !this._diagnosticsEnabled) {
+            this.resetDiagnosticsStats();
+        }
+        this._diagnosticsEnabled = next;
+        this.forEachFrame((frame) => {
+            frame.setDiagnosticsEnabled?.(next);
+        });
+    }
+
+    /**
+     * 누적된 슬롯 경합 카운터를 초기화합니다.
+     */
+    resetDiagnosticsStats() {
+        this._diagCounters.staleSessionDrops = 0;
+        this._diagCounters.stalePreloadAborts = 0;
+        this._diagCounters.transitionLockSkips = 0;
+        this._diagCounters.preloadFailCount = 0;
+    }
+
+    /**
+     * 현재 슬롯·타이머·프레임·경합 카운터 스냅샷을 읽기 전용으로 반환합니다.
+     * @returns {Object}
+     */
+    getDiagnosticsSnapshot() {
+        return {
+            slotMode: this.slotMode,
+            isTransitioning: this._isTransitioning,
+            hasPromotingFrame: Boolean(this._promotingFrame),
+            hasPreloadTimer: Boolean(this._preloadTimer),
+            activeTimerCount: this._preloadTimer ? 1 : 0,
+            sessionToken: this._sessionToken,
+            preloadToken: this._preloadToken,
+            transitionToken: this._transitionToken,
+            frames: {
+                prev: this.prevFrame?.getDiagnosticsSnapshot?.() || null,
+                current: this.currentFrame?.getDiagnosticsSnapshot?.() || null,
+                next: this.nextFrame?.getDiagnosticsSnapshot?.() || null
+            },
+            counters: { ...this._diagCounters }
+        };
     }
 
     /**
@@ -226,6 +308,9 @@ export class SlotController {
         ) {
             await this.currentFrame.ready();
             if (token !== this._sessionToken || this._isDestroyed || this.currentFrame.isDestroyed || this.currentFrame.state === FrameState.FAILED) {
+                if (!this._isDestroyed && token !== this._sessionToken) {
+                    this._emitDiag('staleSessionDrop', { caller: 'mountChapter:currentReuse', targetIdx });
+                }
                 return null;
             }
             this.currentFrame.activate();
@@ -284,6 +369,9 @@ export class SlotController {
         }
 
         if (token !== this._sessionToken || this._isDestroyed || frame.isDestroyed || frame.state !== FrameState.READY) {
+            if (!this._isDestroyed && token !== this._sessionToken) {
+                this._emitDiag('staleSessionDrop', { caller: 'mountChapter:freshMount', targetIdx });
+            }
             if (this.currentFrame === frame) {
                 this.currentFrame = null;
             }
@@ -313,7 +401,11 @@ export class SlotController {
      * @returns {Promise<ChapterFrame|null>}
      */
     async moveChapter(direction, options = {}) {
-        if (this._isDestroyed || this._isTransitioning || !this.currentFrame) return null;
+        if (this._isDestroyed || !this.currentFrame) return null;
+        if (this._isTransitioning) {
+            this._emitDiag('transitionLockSkip', { direction, currentIdx: this.currentFrame.spineIndex });
+            return null;
+        }
 
         const currentIdx = this.currentFrame.spineIndex;
         const spineCount = this.getSpineCount();
@@ -337,12 +429,16 @@ export class SlotController {
                     currentFrame: this.currentFrame
                 });
                 if (this._isDestroyed || preHookSessionToken !== this._sessionToken) {
+                    if (!this._isDestroyed && preHookSessionToken !== this._sessionToken) {
+                        this._emitDiag('staleSessionDrop', { caller: 'moveChapter:afterHook', direction, currentIdx, targetIdx });
+                    }
                     return null;
                 }
                 if (hookResult && hookResult.handled) {
                     return null;
                 }
                 if (!this.currentFrame || this.currentFrame.spineIndex !== currentIdx) {
+                    this._emitDiag('staleSessionDrop', { caller: 'moveChapter:frameChanged', direction, currentIdx, targetIdx });
                     return null;
                 }
             }
@@ -417,6 +513,9 @@ export class SlotController {
             candidate.isDestroyed ||
             candidate.state !== FrameState.READY
         ) {
+            if (!this._isDestroyed && token !== this._sessionToken) {
+                this._emitDiag('staleSessionDrop', { caller: '_promoteSlot', role, spineIndex: candidate.spineIndex });
+            }
             return null;
         }
 
@@ -503,6 +602,9 @@ export class SlotController {
         const runPreload = async () => {
             this._preloadTimer = null;
             if (!isPreloadStillValid()) {
+                if (!this._isDestroyed) {
+                    this._emitDiag('stalePreloadAbort', { stage: 'entry', currentIdx });
+                }
                 this.logger?.trace?.({
                     scope: 'SlotController',
                     action: 'preloadAbort',
@@ -538,6 +640,9 @@ export class SlotController {
                         initialPosition: 'start'
                     });
                     if (!isPreloadStillValid()) {
+                        if (!this._isDestroyed) {
+                            this._emitDiag('stalePreloadAbort', { stage: 'nextReady', spineIndex: nextIdx });
+                        }
                         const isBeingPromoted = this._promotingFrame === nextF || this.currentFrame === nextF;
                         if (!isBeingPromoted) {
                             if (this.nextFrame === nextF) this.nextFrame = null;
@@ -556,6 +661,7 @@ export class SlotController {
                 } catch (e) {
                     if (this.nextFrame === nextF) this.nextFrame = null;
                     this._destroyFrame(nextF);
+                    this._emitDiag('preloadFail', { role: 'next', spineIndex: nextIdx, message: e?.message || 'mount failed' });
                     this.logger?.trace?.({
                         scope: 'SlotController',
                         action: 'preloadNextFail',
@@ -567,7 +673,12 @@ export class SlotController {
                 }
             }
 
-            if (!isPreloadStillValid()) return;
+            if (!isPreloadStillValid()) {
+                if (!this._isDestroyed) {
+                    this._emitDiag('stalePreloadAbort', { stage: 'beforePrev', currentIdx });
+                }
+                return;
+            }
 
             // 2순위: 이전 챕터 마지막 페이지 대기
             const prevIdx = currentIdx - 1;
@@ -584,6 +695,9 @@ export class SlotController {
                         initialPosition: 'end'
                     });
                     if (!isPreloadStillValid()) {
+                        if (!this._isDestroyed) {
+                            this._emitDiag('stalePreloadAbort', { stage: 'prevReady', spineIndex: prevIdx });
+                        }
                         const isBeingPromoted = this._promotingFrame === prevF || this.currentFrame === prevF;
                         if (!isBeingPromoted) {
                             if (this.prevFrame === prevF) this.prevFrame = null;
@@ -602,6 +716,7 @@ export class SlotController {
                 } catch (e) {
                     if (this.prevFrame === prevF) this.prevFrame = null;
                     this._destroyFrame(prevF);
+                    this._emitDiag('preloadFail', { role: 'prev', spineIndex: prevIdx, message: e?.message || 'mount failed' });
                     this.logger?.trace?.({
                         scope: 'SlotController',
                         action: 'preloadPrevFail',
@@ -676,7 +791,8 @@ export class SlotController {
             href: this.getSectionHref(spineIndex),
             container: this.container,
             hookBus: this.hookBus,
-            logger: this.logger
+            logger: this.logger,
+            diagnostics: this._diagnosticsEnabled
         });
     }
 
