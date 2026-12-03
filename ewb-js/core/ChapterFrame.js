@@ -1,5 +1,6 @@
 /**
- * 🖼️ 단일 챕터 독립 iframe 생명주기 및 사전 조판 완결 단위 (ChapterFrame)
+ * 🖼️ 단일 챕터 독립 iframe 생명주기 및 사전 조판 완결 단위 (ChapterFrame - ESM Component Facade)
+ * - 🧩 [ESM 컴포넌트 파사드] core/frame/{frameDomUtils, frameClipAndMetrics, frameEventBinder, frameResourceLoader} 단방향 조합
  * - 🏛️ [상태 머신] IDLE ➔ MOUNTING ➔ RENDERING ➔ READY ➔ DESTROYED
  * - ⚡ [사전 완결 대기] HTML 주입, 훅, 스타일, 웹폰트, 이미지, Spacer까지 100% 끝난 readyPromise 제공
  * - 🛡️ [XHTML 자가 폴백 & Abort 해제] 엄격 XML 오류 시 text/html 1회 폴백, 파괴 시 _loadIframeUrl 즉시 해제, 백그라운드 rAF 타임아웃 보장
@@ -21,14 +22,33 @@ import {
     calculateLayoutMetrics,
     collectVisibleTextLines,
     getFirstVisibleLine,
-    getLastVisibleLine,
-    resolveNonCrossingCutY
+    getLastVisibleLine
 } from '../layout/ViewportSnap.js';
 import {
     captureLayoutSnapshot,
     createBufferedLayoutLogger,
     emitPureLayoutReport
 } from '../utils/LayoutTraceReporter.js';
+import {
+    USER_STYLE_ID,
+    THEME_STYLE_ID,
+    waitTwoFrames,
+    detectXhtmlDocument,
+    cloneLayoutSnapshot,
+    applyFrameStyleElement,
+    applyIframeBoxStyles,
+    syncVisibilityStyles,
+    syncScrollingAttribute
+} from './frame/frameDomUtils.js';
+import {
+    computeAndApplyViewportClipMask,
+    computeClippingMetrics
+} from './frame/frameClipAndMetrics.js';
+import {
+    bindFrameLinkClickListener,
+    createNativeScrollController
+} from './frame/frameEventBinder.js';
+import { createFrameResourceLoader } from './frame/frameResourceLoader.js';
 
 export const FrameState = {
     IDLE: 'IDLE',
@@ -39,81 +59,13 @@ export const FrameState = {
     DESTROYED: 'DESTROYED'
 };
 
-const USER_STYLE_ID = 'ewb-user-style';
-const THEME_STYLE_ID = 'ewb-theme-style';
-const NATIVE_SCROLL_SETTLE_MS = 140;
-const MAX_BOTTOM_MASK_LINES = 5;
-
 /**
- * 지정된 시간(ms) 후 무조건 resolve되는 안전 타임아웃 프로미스
- * @param {number} ms
- * @returns {Promise<'timeout'>}
+ * 전달받은 옵션 인자가 순수 객체가 아닐 때 안전하게 빈 객체로 정규화합니다.
+ * @param {unknown} options
+ * @returns {Object}
  */
-function waitTimeout(ms) {
-    return new Promise((resolve) => setTimeout(() => resolve('timeout'), ms));
-}
-
-/**
- * 2회 requestAnimationFrame 페인트 안정화 대기 (백그라운드 탭 rAF 스로틀링 대비 상한 타임아웃 포함)
- * @param {Window} [win=window]
- * @param {number} [timeoutMs=120]
- * @returns {Promise<void>}
- */
-function waitTwoFrames(win = window, timeoutMs = 120) {
-    const raf = (win && typeof win.requestAnimationFrame === 'function')
-        ? win.requestAnimationFrame.bind(win)
-        : window.requestAnimationFrame.bind(window);
-    return new Promise((resolve) => {
-        let settled = false;
-        const finish = () => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timerId);
-            resolve();
-        };
-        const timerId = setTimeout(finish, timeoutMs);
-        try {
-            raf(() => raf(finish));
-        } catch (e) {
-            finish();
-        }
-    });
-}
-
-/**
- * HTML/XHTML 문자열의 선두 프롤로그와 루트 <html> 태그만 검사해 XHTML 여부를 판별합니다.
- * - 본문 텍스트에 포함된 'http://www.w3.org/1999/xhtml' 문자열로 인한 오판을 방지합니다.
- * @param {string} [rawHtml='']
- * @returns {boolean}
- */
-function detectXhtmlDocument(rawHtml = '') {
-    const trimmed = String(rawHtml || '').trimStart();
-    if (/^(?:<\?xml\b|<!DOCTYPE\s+html[^>]*XHTML)/i.test(trimmed)) {
-        return true;
-    }
-    const withoutPrologue = trimmed.replace(/^(?:<\?xml[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<!--[\s\S]*?-->|\s)+/gi, '');
-    const htmlTagMatch = /^<html\b([^>]*)>/i.exec(withoutPrologue);
-    if (htmlTagMatch && /xmlns\s*=\s*['"]http:\/\/www\.w3\.org\/1999\/xhtml['"]/i.test(htmlTagMatch[1])) {
-        return true;
-    }
-    return false;
-}
-
-/**
- * 조판 스냅샷 객체를 읽기 전용 반환용으로 안전 복사합니다.
- * @param {Object|null} snapshot
- * @returns {Object|null}
- */
-function cloneLayoutSnapshot(snapshot) {
-    if (!snapshot || typeof snapshot !== 'object') return null;
-    return {
-        ...snapshot,
-        metrics: snapshot.metrics ? { ...snapshot.metrics } : null,
-        pagination: snapshot.pagination ? { ...snapshot.pagination } : null,
-        styles: snapshot.styles ? { ...snapshot.styles } : null,
-        dom: snapshot.dom ? { ...snapshot.dom } : null,
-        clipping: snapshot.clipping ? { ...snapshot.clipping } : null
-    };
+function ensureObjectOptions(options) {
+    return (options && typeof options === 'object') ? options : {};
 }
 
 /**
@@ -130,14 +82,15 @@ export class ChapterFrame {
      * @param {boolean} [options.isBaseline=false] - 순수 엔진 Baseline 계측용 임시 프레임 여부
      * @param {boolean} [options.diagnostics=false] - 온디맨드 진단 계측 활성 여부
      */
-    constructor({ spineIndex, href = '', container, hookBus = null, logger = null, isBaseline = false, diagnostics = false } = {}) {
-        this.spineIndex = Number(spineIndex ?? 0);
-        this.href = href;
-        this.container = container;
-        this.hookBus = hookBus;
-        this.logger = logger;
-        this.isBaseline = Boolean(isBaseline);
-        this._diagnosticsEnabled = Boolean(diagnostics);
+    constructor(options = {}) {
+        const safeOpts = ensureObjectOptions(options);
+        this.spineIndex = Number(safeOpts.spineIndex ?? 0);
+        this.href = safeOpts.href || '';
+        this.container = safeOpts.container;
+        this.hookBus = safeOpts.hookBus || null;
+        this.logger = safeOpts.logger || null;
+        this.isBaseline = Boolean(safeOpts.isBaseline);
+        this._diagnosticsEnabled = Boolean(safeOpts.diagnostics);
 
         this.state = FrameState.IDLE;
         this.isActive = false;
@@ -159,15 +112,27 @@ export class ChapterFrame {
         this._lastLayoutOptions = {};
         this._maskedBottomPx = 0;
 
-        this._suppressNativeScrollUntil = 0;
-        this._nativeScrollSettleTimer = null;
-        this._lateImageSpacerTimer = null;
-
         this._isMountingPipeline = false;
         this._layoutLogChannel = null;
         this._initialLayoutSnapshot = null;
         this._lastLayoutSnapshot = null;
         this._lastMountTimings = null;
+
+        this._scrollWatcher = createNativeScrollController({
+            spineIndex: this.spineIndex,
+            frame: this,
+            isBaseline: this.isBaseline,
+            isDestroyed: () => this.isDestroyed,
+            isActive: () => this.isActive,
+            getFlow: () => this.paginator?.flow || this._lastLayoutOptions?.flow,
+            getMetrics: () => this.getMetrics(),
+            onClearClipMaskFast: () => this._clearClipMaskFast(),
+            hookBus: this.hookBus,
+            logger: this.logger
+        });
+        this._resourceLoader = createFrameResourceLoader({
+            spineIndex: this.spineIndex
+        });
     }
 
     /**
@@ -195,8 +160,8 @@ export class ChapterFrame {
             hasBlobUrl: Boolean(this._blobUrl),
             hasIframe: Boolean(this.iframe),
             hasDoc: Boolean(this.doc),
-            hasNativeScrollTimer: Boolean(this._nativeScrollSettleTimer),
-            hasLateImageTimer: Boolean(this._lateImageSpacerTimer),
+            hasNativeScrollTimer: this._scrollWatcher.hasTimer(),
+            hasLateImageTimer: this._resourceLoader.hasLateTimer(),
             abortSignalAborted: Boolean(this._abortController?.signal?.aborted),
             lastMountTimings: this._lastMountTimings ? { ...this._lastMountTimings } : null
         };
@@ -212,13 +177,8 @@ export class ChapterFrame {
      * @param {'start'|'end'} [params.initialPosition='start'] - 준비 완료 후 초기 안착 위치
      * @returns {Promise<ChapterFrame>}
      */
-    mount({
-        htmlSource,
-        layoutOptions = {},
-        userCss = '',
-        active = false,
-        initialPosition = 'start'
-    } = {}) {
+    mount(params = {}) {
+        const safeParams = ensureObjectOptions(params);
         if (this.isDestroyed) {
             return Promise.reject(new Error(`ChapterFrame(${this.spineIndex}) is already destroyed`));
         }
@@ -227,11 +187,13 @@ export class ChapterFrame {
         }
 
         const token = ++this._mountToken;
-        this._userCss = userCss || '';
-        this._lastLayoutOptions = { ...layoutOptions };
-        this.isActive = Boolean(active);
+        const safeLayoutOpts = ensureObjectOptions(safeParams.layoutOptions);
+        this._userCss = safeParams.userCss || '';
+        this._lastLayoutOptions = { ...safeLayoutOpts };
+        this.isActive = Boolean(safeParams.active);
 
-        this._readyPromise = this._executeMountPipeline(token, htmlSource, layoutOptions, initialPosition);
+        const initialPosition = safeParams.initialPosition || 'start';
+        this._readyPromise = this._executeMountPipeline(token, safeParams.htmlSource, safeLayoutOpts, initialPosition);
         return this._readyPromise;
     }
 
@@ -304,8 +266,15 @@ export class ChapterFrame {
             this.state = FrameState.RENDERING;
             this.setUserStyle(this._userCss);
             this.setThemeStyle(this._themeCss);
-            this._bindLinkClickListener();
-            this._bindNativeScrollListener();
+            bindFrameLinkClickListener({
+                doc: this.doc,
+                spineIndex: this.spineIndex,
+                href: this.href,
+                hookBus: this.hookBus,
+                frame: this,
+                signal: this._abortController.signal
+            });
+            this._scrollWatcher.bind(this.doc, this._abortController.signal);
 
             if (this.hookBus && typeof this.hookBus.emitAsync === 'function') {
                 await this.hookBus.emitAsync('onFrameMount', {
@@ -346,8 +315,8 @@ export class ChapterFrame {
             const tLayoutStart = measureDiag ? performance.now() : 0;
             const finalOptions = this._lastLayoutOptions;
             const finalMetrics = calculateLayoutMetrics(finalOptions);
-            this._applyIframeBoxStyles(this.iframe, finalMetrics, finalOptions);
-            this._syncScrollingAttribute(finalOptions.flow);
+            applyIframeBoxStyles(this.iframe, finalMetrics, finalOptions);
+            syncScrollingAttribute(this.iframe, finalOptions.flow, this.isDestroyed);
             this._markProgrammaticScroll(120);
             const finalLayout = this.paginator.applyLayout(finalOptions);
 
@@ -427,96 +396,13 @@ export class ChapterFrame {
     }
 
     /**
-     * 문서 내 <a href> / <area href> 클릭을 감지해 HookBus('onLinkClick')로 중계합니다.
-     * @private
-     */
-    _bindLinkClickListener() {
-        if (!this.doc || !this.hookBus || typeof this.hookBus.emitSync !== 'function') return;
-        this.doc.addEventListener('click', (event) => {
-            const targetEl = event.target?.nodeType === 3 ? event.target.parentElement : event.target;
-            const anchor = targetEl?.closest?.('a[href], area[href]');
-            if (!anchor) return;
-
-            const rawHref = anchor.getAttribute('href') || '';
-            const trimmedHref = rawHref.trim();
-            if (!trimmedHref) return;
-
-            const isExternal = /^(?:https?:|mailto:|tel:|sms:|ftp:|\/\/)/i.test(trimmedHref);
-            const res = this.hookBus.emitSync('onLinkClick', {
-                spineIndex: this.spineIndex,
-                chapterHref: this.href,
-                href: rawHref,
-                anchor,
-                isExternal,
-                event,
-                doc: this.doc,
-                frame: this
-            }, { stopOnHandled: true });
-
-            if (res?.handled && !event.defaultPrevented) {
-                event.preventDefault();
-            }
-        }, { signal: this._abortController.signal });
-    }
-
-    /**
-     * scrolled 모드에서 사용자 네이티브 스크롤을 감지해 스크롤 중 마스킹을 즉시 해제하고 정착 후 1회만 onNativeScrollEnd를 발행합니다.
-     * @returns {void}
-     * @private
-     */
-    _bindNativeScrollListener() {
-        if (!this.doc) return;
-        this.doc.addEventListener('scroll', () => {
-            if (this.isDestroyed || this.isBaseline || !this.isActive) return;
-            if (this.paginator?.flow !== 'scrolled' && this._lastLayoutOptions?.flow !== 'scrolled') return;
-            if (Date.now() < this._suppressNativeScrollUntil) return;
-
-            this._clearClipMaskFast();
-
-            if (this._nativeScrollSettleTimer) {
-                clearTimeout(this._nativeScrollSettleTimer);
-            }
-            this._nativeScrollSettleTimer = setTimeout(() => {
-                this._nativeScrollSettleTimer = null;
-                if (this.isDestroyed || this.isBaseline || !this.isActive) return;
-                if (this.paginator?.flow !== 'scrolled') return;
-                if (Date.now() < this._suppressNativeScrollUntil) return;
-
-                const stats = this.getMetrics();
-                this.logger?.trace?.({
-                    scope: 'ChapterFrame',
-                    action: 'nativeScrollEnd',
-                    caller: 'ChapterFrame:_bindNativeScrollListener',
-                    state: this.paginator.flow,
-                    delta: `spine=${this.spineIndex}, scrollPos=${stats.scrollPos.toFixed(1)}px, page=${stats.currentPage + 1}/${stats.totalPages}`,
-                    result: 'emit onNativeScrollEnd'
-                });
-
-                if (this.hookBus && typeof this.hookBus.emitSync === 'function') {
-                    this.hookBus.emitSync('onNativeScrollEnd', {
-                        spineIndex: this.spineIndex,
-                        frame: this
-                    }, { stopOnHandled: false });
-                }
-            }, NATIVE_SCROLL_SETTLE_MS);
-        }, { capture: true, passive: true, signal: this._abortController.signal });
-    }
-
-    /**
      * 프로그래매틱 scrollTo 호출 직후 발생하는 브라우저 비동기 scroll 이벤트를 억제해 중복 relocate를 방지합니다.
      * @param {number} [durationMs=120] - 억제 유지 시간(ms)
      * @returns {void}
      * @private
      */
     _markProgrammaticScroll(durationMs = 120) {
-        const until = Date.now() + Math.max(0, Number(durationMs) || 0);
-        if (until > this._suppressNativeScrollUntil) {
-            this._suppressNativeScrollUntil = until;
-        }
-        if (this._nativeScrollSettleTimer) {
-            clearTimeout(this._nativeScrollSettleTimer);
-            this._nativeScrollSettleTimer = null;
-        }
+        this._scrollWatcher.markProgrammaticScroll(durationMs);
     }
 
     /**
@@ -537,24 +423,7 @@ export class ChapterFrame {
      * @private
      */
     _clearNativeScrollSettleTimer() {
-        if (this._nativeScrollSettleTimer) {
-            clearTimeout(this._nativeScrollSettleTimer);
-            this._nativeScrollSettleTimer = null;
-        }
-    }
-
-    /**
-     * 현재 flow 모드에 맞춰 iframe의 scrolling 속성을 동기화합니다.
-     * @param {'paginated'|'scrolled'} [flow] - 현재 조판 흐름 모드
-     * @returns {void}
-     * @private
-     */
-    _syncScrollingAttribute(flow) {
-        if (!this.iframe || this.isDestroyed) return;
-        const nextScrolling = flow === 'scrolled' ? 'auto' : 'no';
-        if (this.iframe.getAttribute('scrolling') !== nextScrolling) {
-            this.iframe.setAttribute('scrolling', nextScrolling);
-        }
+        this._scrollWatcher.clearSettleTimer();
     }
 
     /**
@@ -582,57 +451,11 @@ export class ChapterFrame {
         }
         iframe.setAttribute('scrolling', layoutOptions?.flow === 'scrolled' ? 'auto' : 'no');
 
-        this._applyIframeBoxStyles(iframe, metrics, layoutOptions);
-        this._syncVisibilityStyles(iframe, this.isActive);
+        applyIframeBoxStyles(iframe, metrics, layoutOptions);
+        syncVisibilityStyles(iframe, this.isActive);
 
         this.iframe = iframe;
         this.container.appendChild(iframe);
-    }
-
-    /**
-     * iframe 외곽 박스 크기 및 여백 스타일을 반영합니다. (챕터 스왑 시 즉각 전환을 위해 transition 비활성)
-     * @param {HTMLIFrameElement} iframe - 대상 iframe 엘리먼트
-     * @param {Object} metrics - 계산된 레이아웃 메트릭
-     * @param {Object} [layoutOptions={}] - 레이아웃 옵션 객체
-     * @returns {void}
-     * @private
-     */
-    _applyIframeBoxStyles(iframe, metrics, layoutOptions = {}) {
-        const bgColor = layoutOptions.backgroundColor || 'transparent';
-        Object.assign(iframe.style, {
-            position: 'absolute',
-            top: `${metrics.paddingTop}px`,
-            left: `${metrics.paddingLeft}px`,
-            width: `${metrics.contentWidth}px`,
-            height: `${metrics.pageHeight}px`,
-            border: 'none',
-            margin: '0',
-            padding: '0',
-            background: bgColor,
-            boxSizing: 'border-box',
-            transition: 'none'
-        });
-    }
-
-    /**
-     * 활성화(전면 표시) vs 백그라운드 대기 스타일을 동기화합니다. (display: none 미사용)
-     * @private
-     */
-    _syncVisibilityStyles(iframe, active) {
-        if (!iframe) return;
-        if (active) {
-            iframe.style.zIndex = '2';
-            iframe.style.opacity = '1';
-            iframe.style.visibility = 'visible';
-            iframe.style.pointerEvents = 'auto';
-            iframe.removeAttribute('aria-hidden');
-        } else {
-            iframe.style.zIndex = '1';
-            iframe.style.opacity = '0';
-            iframe.style.visibility = 'hidden';
-            iframe.style.pointerEvents = 'none';
-            iframe.setAttribute('aria-hidden', 'true');
-        }
     }
 
     /**
@@ -640,102 +463,36 @@ export class ChapterFrame {
      * @private
      */
     _loadIframeUrl(url, token) {
-        return new Promise((resolve, reject) => {
-            if (!this.iframe || !this._isValidMount(token) || this._abortController.signal.aborted) {
-                reject(new Error('Invalid mount state'));
-                return;
-            }
-
-            let settled = false;
-            const cleanup = () => {
-                this.iframe?.removeEventListener('load', onLoad);
-                this.iframe?.removeEventListener('error', onError);
-                this._abortController.signal.removeEventListener('abort', onAbort);
-            };
-            const onLoad = () => {
-                if (settled) return;
-                settled = true;
-                cleanup();
-                resolve();
-            };
-            const onError = () => {
-                if (settled) return;
-                settled = true;
-                cleanup();
-                reject(new Error(`Failed to load iframe blob for spine ${this.spineIndex}`));
-            };
-            const onAbort = () => {
-                if (settled) return;
-                settled = true;
-                cleanup();
-                reject(new Error(`Aborted iframe load for spine ${this.spineIndex}`));
-            };
-
-            this._abortController.signal.addEventListener('abort', onAbort, { once: true });
-            this.iframe.addEventListener('load', onLoad, { once: true });
-            this.iframe.addEventListener('error', onError, { once: true });
-            this.iframe.src = url;
+        return this._resourceLoader.loadIframeUrl({
+            iframe: this.iframe,
+            url,
+            signal: this._abortController.signal,
+            isValidMount: () => this._isValidMount(token)
         });
     }
 
     /**
-     * 문서 내 웹폰트 및 이미지 디코딩 완료를 유한 시간 내에 대기하고,
-     * 타임아웃 이후 늦게 완료되는 이미지에 대해서는 스냅 맵과 끝 여백(Spacer)을 60ms 디바운스로 재동기화합니다.
+     * 문서 내 웹폰트 및 이미지 디코딩 완료를 유한 시간 내에 대기합니다.
      * @private
      */
-    async _waitForFontsAndImages(token) {
-        if (!this.doc || !this._isValidMount(token)) return;
-
-        if (this.doc.fonts && this.doc.fonts.ready) {
-            await Promise.race([
-                this.doc.fonts.ready.catch(() => {}),
-                waitTimeout(400)
-            ]);
-            if (!this._isValidMount(token)) return;
-        }
-
-        const imgs = Array.from(this.doc.querySelectorAll('img'));
-        if (imgs.length > 0) {
-            const imgPromises = imgs.slice(0, 32).map((img) => {
-                if (img.complete) {
-                    return typeof img.decode === 'function' ? img.decode().catch(() => {}) : Promise.resolve();
+    _waitForFontsAndImages(token) {
+        return this._resourceLoader.waitForFontsAndImages({
+            doc: this.doc,
+            signal: this._abortController.signal,
+            isValidMount: () => this._isValidMount(token),
+            isBaseline: this.isBaseline,
+            onLateImageSettled: () => {
+                if (this.isDestroyed || this.state !== FrameState.READY || !this.paginator || !this.doc?.body?.isConnected) {
+                    return;
                 }
-                return new Promise((res) => {
-                    img.addEventListener('load', res, { once: true, signal: this._abortController.signal });
-                    img.addEventListener('error', res, { once: true, signal: this._abortController.signal });
-                });
-            });
-            await Promise.race([Promise.all(imgPromises), waitTimeout(500)]);
-            if (!this._isValidMount(token)) return;
-
-            if (!this.isBaseline) {
-                const pendingImgs = imgs.filter((img) => !img.complete);
-                if (pendingImgs.length > 0) {
-                    const scheduleLateSpacerSync = () => {
-                        if (this.isDestroyed || this._mountToken !== token) return;
-                        if (this._lateImageSpacerTimer) clearTimeout(this._lateImageSpacerTimer);
-                        this._lateImageSpacerTimer = setTimeout(() => {
-                            this._lateImageSpacerTimer = null;
-                            if (this.isDestroyed || this.state !== FrameState.READY || !this.paginator || !this.doc?.body?.isConnected) {
-                                return;
-                            }
-                            if (this.paginator.flow === 'scrolled' && typeof this.paginator.refreshScrolledSnapMap === 'function') {
-                                this.paginator.refreshScrolledSnapMap();
-                            } else {
-                                this.paginator.ensureEndSpacer();
-                            }
-                            this.syncViewportClipMask({ enabled: true });
-                        }, 60);
-                    };
-                    for (const pImg of pendingImgs) {
-                        pImg.addEventListener('load', scheduleLateSpacerSync, {
-                            once: true,
-                            signal: this._abortController.signal
-                        });
-                    }
+                if (this.paginator.flow === 'scrolled' && typeof this.paginator.refreshScrolledSnapMap === 'function') {
+                    this.paginator.refreshScrolledSnapMap();
+                } else {
+                    this.paginator.ensureEndSpacer();
                 }
+                this.syncViewportClipMask({ enabled: true });
             }
-        }
+        });
     }
 
     /**
@@ -764,20 +521,12 @@ export class ChapterFrame {
     setUserStyle(cssText = '') {
         this._userCss = cssText || '';
         if (!this.doc || this.isDestroyed) return;
-
-        const head = this.doc.head || this.doc.documentElement;
-        let styleEl = this.doc.getElementById(USER_STYLE_ID);
-        if (!styleEl) {
-            styleEl = this.doc.createElement('style');
-            styleEl.id = USER_STYLE_ID;
-            const themeEl = this.doc.getElementById(THEME_STYLE_ID);
-            if (themeEl) {
-                head.insertBefore(styleEl, themeEl);
-            } else {
-                head.appendChild(styleEl);
-            }
-        }
-        styleEl.textContent = this._userCss;
+        applyFrameStyleElement({
+            doc: this.doc,
+            styleId: USER_STYLE_ID,
+            cssText: this._userCss,
+            beforeStyleId: THEME_STYLE_ID
+        });
     }
 
     /**
@@ -787,15 +536,11 @@ export class ChapterFrame {
     setThemeStyle(cssText = '') {
         this._themeCss = cssText || '';
         if (!this.doc || this.isDestroyed) return;
-
-        const head = this.doc.head || this.doc.documentElement;
-        let styleEl = this.doc.getElementById(THEME_STYLE_ID);
-        if (!styleEl) {
-            styleEl = this.doc.createElement('style');
-            styleEl.id = THEME_STYLE_ID;
-            head.appendChild(styleEl);
-        }
-        styleEl.textContent = this._themeCss;
+        applyFrameStyleElement({
+            doc: this.doc,
+            styleId: THEME_STYLE_ID,
+            cssText: this._themeCss
+        });
     }
 
     /**
@@ -811,130 +556,27 @@ export class ChapterFrame {
     }
 
     /**
-     * 지정 Y좌표(limitY) 위쪽 뷰포트 영역에 실제 렌더링된 미디어가 있는지 확인합니다.
-     * @param {number} limitY - 하단 걸침 텍스트 시작 Y (px)
-     * @returns {boolean}
-     * @private
-     */
-    _hasVisibleMediaAbove(limitY) {
-        if (!this.doc?.body || limitY <= 1) return false;
-        const mediaList = this.doc.body.querySelectorAll('img, svg, video, canvas, iframe, object, embed');
-        for (const el of mediaList) {
-            if (el.closest?.('[data-ewb-end-spacer="true"], [data-ewb-img-lead-spacer="true"]')) continue;
-            const r = el.getBoundingClientRect();
-            if (r.width > 1 && r.height > 1 && r.bottom > 1 && r.top < limitY - 1) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
      * scrolled 모드 페이지 정지 시 하단 경계에 반쯤 걸친 줄을 시각적으로 가립니다.
-     * - 스냅 맵 일치 시 O(1)로 사전 계산된 clipHeight를 즉시 적용합니다.
-     * - 폴백 경로(이미지 없는 챕터 및 자유 스크롤 복귀)에서도 표 셀 등 반 줄 어긋난 교차 줄을 최하단 5줄 이내에서 함께 마스킹합니다.
-     * - 이미지 포함 화면에서 온전한 텍스트 줄이 0개이고 하단에 글자가 걸린 경우에도 마스킹을 유지합니다.
-     * - paginated 모드, 자유 픽셀 스크롤 또는 smooth 애니메이션 중에는 즉시 해제됩니다.
      * @param {Object} [options={}]
      * @param {boolean} [options.enabled=true] - 마스킹 활성 여부
      * @returns {number} 적용된 하단 마스킹 높이(px)
      */
-    syncViewportClipMask({ enabled = true } = {}) {
-        if (!this.iframe || this.isDestroyed) {
-            this._maskedBottomPx = 0;
-            return 0;
-        }
-
-        if (!enabled || this.paginator?.flow !== 'scrolled' || !this.doc || !this.paginator?.metrics) {
-            this._maskedBottomPx = 0;
-            this.iframe.style.clipPath = 'none';
-            return 0;
-        }
-
-        const pageH = this.paginator.metrics.pageHeight;
-        const lineH = Math.max(12, Number(this.paginator.metrics.exactLineHeightPx || 24));
-        const minAllowedCutY = Math.max(lineH, pageH - (lineH * MAX_BOTTOM_MASK_LINES));
-
-        const matchedSnap = this.paginator.getMatchedSnapPage?.();
-        if (matchedSnap?.page) {
-            const clipBottomPx = Math.max(0, Math.min(pageH - 12, Math.ceil(pageH - matchedSnap.page.clipHeight)));
-            this._maskedBottomPx = clipBottomPx;
-            this.iframe.style.clipPath = clipBottomPx > 0
-                ? `inset(0px 0px ${clipBottomPx}px 0px)`
-                : 'none';
-            return clipBottomPx;
-        }
-
-        const lines = this.getVisibleLines({ resolveLineText: false });
-        const bottomClipped = lines.filter((l) => l.bottomCutPx > 0.5 && l.top > 0);
-        const fullyVisible = lines.filter((l) => l.isFullyVisible);
-
-        if (bottomClipped.length === 0) {
-            this._maskedBottomPx = 0;
-            this.iframe.style.clipPath = 'none';
-            return 0;
-        }
-
-        const firstBottomClipped = bottomClipped[0];
-
-        if (fullyVisible.length === 0) {
-            const hasMediaAbove = Boolean(
-                this.paginator.hasMedia?.() &&
-                firstBottomClipped.top >= 12 &&
-                this._hasVisibleMediaAbove(firstBottomClipped.top)
-            );
-            if (!hasMediaAbove) {
-                this._maskedBottomPx = 0;
-                this.iframe.style.clipPath = 'none';
-                return 0;
-            }
-            const resolvedCutY = resolveNonCrossingCutY(
-                lines,
-                firstBottomClipped.top,
-                minAllowedCutY,
-                (l) => l.top,
-                (l) => l.bottom
-            );
-            const safeCutY = Math.max(0, resolvedCutY - 0.5);
-            const clipBottomPx = Math.max(0, Math.min(pageH - 12, Math.ceil(pageH - safeCutY)));
-            this._maskedBottomPx = clipBottomPx;
-            this.iframe.style.clipPath = clipBottomPx > 0
-                ? `inset(0px 0px ${clipBottomPx}px 0px)`
-                : 'none';
-            return clipBottomPx;
-        }
-
-        const lastFullLine = fullyVisible[fullyVisible.length - 1];
-        const rawCutY = Math.max(0, Math.min(firstBottomClipped.top, lastFullLine.bottom + 1));
-        const resolvedCutY = resolveNonCrossingCutY(
-            lines,
-            rawCutY,
-            minAllowedCutY,
-            (l) => l.top,
-            (l) => l.bottom
-        );
-
-        let prevBottom = 0;
-        for (const l of lines) {
-            if (l.top < resolvedCutY - 0.1 && l.bottom <= resolvedCutY + 0.5 && l.bottom > prevBottom) {
-                prevBottom = l.bottom;
-            }
-        }
-
-        const idealMaskBottom = Math.ceil(pageH - Math.max(0, resolvedCutY - 0.2));
-        const maxSafeMask = prevBottom > 0 ? Math.max(0, Math.floor(pageH - prevBottom)) : idealMaskBottom;
-        const clipBottomPx = Math.max(0, Math.min(pageH - 12, Math.min(idealMaskBottom, maxSafeMask)));
-
-        this._maskedBottomPx = clipBottomPx;
-        this.iframe.style.clipPath = clipBottomPx > 0
-            ? `inset(0px 0px ${clipBottomPx}px 0px)`
-            : 'none';
-        return clipBottomPx;
+    syncViewportClipMask(options = {}) {
+        const safeOpts = ensureObjectOptions(options);
+        const enabled = safeOpts.enabled !== false;
+        this._maskedBottomPx = computeAndApplyViewportClipMask({
+            iframe: this.iframe,
+            doc: this.doc,
+            paginator: this.paginator,
+            isDestroyed: this.isDestroyed,
+            getVisibleLines: (opts) => this.getVisibleLines(opts),
+            enabled
+        });
+        return this._maskedBottomPx;
     }
 
     /**
      * 현재 프레임의 상·하단 경계 텍스트 잘림 실측치, 가시 줄 수, 문단 수 및 마스킹 적용 상태를 반환합니다.
-     * - visibleBottomCutPx는 pageHeight 초과 줄뿐만 아니라 실제 clip-path 마스킹 경계(effectiveBottom)에 걸린 모든 줄을 검사합니다.
      * @returns {{
      *   topCutPx: number,
      *   rawBottomCutPx: number,
@@ -951,67 +593,13 @@ export class ChapterFrame {
      * }}
      */
     getClippingMetrics() {
-        if (this.isDestroyed || !this.doc || !this.paginator?.metrics) {
-            return {
-                topCutPx: 0,
-                rawBottomCutPx: 0,
-                maskedBottomPx: 0,
-                visibleBottomCutPx: 0,
-                topClippedCount: 0,
-                bottomClippedCount: 0,
-                visibleLineCount: 0,
-                fullLineCount: 0,
-                paragraphCount: 0,
-                topClippedText: '',
-                bottomClippedText: '',
-                pageHeight: 0
-            };
-        }
-
-        const m = this.paginator.metrics;
-        const lines = this.getVisibleLines({ resolveLineText: false });
-        const fullyVisible = lines.filter((l) => l.isFullyVisible);
-        const topClipped = lines.filter((l) => l.topCutPx > 0.5);
-        const bottomClipped = lines.filter((l) => l.bottomCutPx > 0.5);
-
-        const blockSet = new Set();
-        for (const l of lines) {
-            const parent = l.node?.parentElement;
-            if (!parent) continue;
-            const blockEl = parent.closest?.('p, div, h1, h2, h3, h4, h5, h6, li, dt, dd, blockquote, pre, section, article') || parent;
-            blockSet.add(blockEl);
-        }
-
-        const topCutPx = topClipped.length > 0
-            ? Number(Math.max(...topClipped.map((l) => l.topCutPx)).toFixed(3))
-            : 0;
-        const rawBottomCutPx = bottomClipped.length > 0
-            ? Number(Math.max(...bottomClipped.map((l) => l.bottomCutPx)).toFixed(3))
-            : 0;
-
-        const maskedBottomPx = this._maskedBottomPx || 0;
-        const effectiveBottom = m.pageHeight - maskedBottomPx;
-        const visibleBottomCutPx = lines.reduce((maxCut, l) => {
-            if (l.top < effectiveBottom - 0.1 && l.bottom > effectiveBottom + 0.5) {
-                return Math.max(maxCut, Number((l.bottom - effectiveBottom).toFixed(3)));
-            }
-            return maxCut;
-        }, 0);
-
-        return {
-            topCutPx,
-            rawBottomCutPx,
-            maskedBottomPx,
-            visibleBottomCutPx: Number(visibleBottomCutPx.toFixed(3)),
-            topClippedCount: topClipped.length,
-            bottomClippedCount: bottomClipped.length,
-            visibleLineCount: lines.length,
-            fullLineCount: fullyVisible.length,
-            paragraphCount: blockSet.size,
-            topClippedText: topClipped[0]?.text?.slice(0, 24) || '',
-            bottomClippedText: bottomClipped[bottomClipped.length - 1]?.text?.slice(0, 24) || '',
-            pageHeight: m.pageHeight
-        };
+        return computeClippingMetrics({
+            doc: this.doc,
+            paginator: this.paginator,
+            isDestroyed: this.isDestroyed,
+            maskedBottomPx: this._maskedBottomPx,
+            getVisibleLines: (opts) => this.getVisibleLines(opts)
+        });
     }
 
     /**
@@ -1021,8 +609,10 @@ export class ChapterFrame {
      * @param {boolean} [options.forceCapture=false] - true면 캐시를 무시하고 현재 DOM 기준으로 새로 계측
      * @returns {{ initial: Object|null, last: Object|null }|null}
      */
-    getLayoutSnapshot({ forceCapture = false } = {}) {
+    getLayoutSnapshot(options = {}) {
         if (this.isDestroyed || !this.doc?.body?.isConnected) return null;
+        const safeOpts = ensureObjectOptions(options);
+        const forceCapture = Boolean(safeOpts.forceCapture);
 
         const current = (!forceCapture && this._lastLayoutSnapshot)
             ? this._lastLayoutSnapshot
@@ -1045,7 +635,8 @@ export class ChapterFrame {
             return { totalPages: 1, currentPage: 0 };
         }
 
-        this._lastLayoutOptions = { ...this._lastLayoutOptions, ...layoutOptions };
+        const safeLayoutOpts = ensureObjectOptions(layoutOptions);
+        this._lastLayoutOptions = { ...this._lastLayoutOptions, ...safeLayoutOpts };
         if (!this.paginator || !this.iframe) {
             return { totalPages: 1, currentPage: 0 };
         }
@@ -1058,8 +649,8 @@ export class ChapterFrame {
         this._markProgrammaticScroll(150);
         try {
             const metrics = calculateLayoutMetrics(this._lastLayoutOptions);
-            this._applyIframeBoxStyles(this.iframe, metrics, this._lastLayoutOptions);
-            this._syncScrollingAttribute(this._lastLayoutOptions.flow);
+            applyIframeBoxStyles(this.iframe, metrics, this._lastLayoutOptions);
+            syncScrollingAttribute(this.iframe, this._lastLayoutOptions.flow, this.isDestroyed);
             res = this.paginator.applyLayout(this._lastLayoutOptions);
 
             if (anchorTarget) {
@@ -1096,8 +687,8 @@ export class ChapterFrame {
     activate() {
         if (this.isDestroyed) return;
         this.isActive = true;
-        this._syncScrollingAttribute(this._lastLayoutOptions?.flow);
-        this._syncVisibilityStyles(this.iframe, true);
+        syncScrollingAttribute(this.iframe, this._lastLayoutOptions?.flow, this.isDestroyed);
+        syncVisibilityStyles(this.iframe, true);
         this.syncViewportClipMask({ enabled: true });
     }
 
@@ -1108,7 +699,7 @@ export class ChapterFrame {
         if (this.isDestroyed) return;
         this.isActive = false;
         this._clearNativeScrollSettleTimer();
-        this._syncVisibilityStyles(this.iframe, false);
+        syncVisibilityStyles(this.iframe, false);
     }
 
     /**
@@ -1149,6 +740,7 @@ export class ChapterFrame {
      */
     getVisibleLines(options = {}) {
         if (!this.doc || !this.paginator?.metrics) return [];
+        const safeOpts = ensureObjectOptions(options);
         const m = this.paginator.metrics;
         return collectVisibleTextLines(this.doc, {
             viewportTop: 0,
@@ -1158,7 +750,7 @@ export class ChapterFrame {
             columnCount: m.columnCount,
             columnWidth: m.columnWidth,
             columnGap: m.columnGap,
-            ...options
+            ...safeOpts
         });
     }
 
@@ -1169,6 +761,7 @@ export class ChapterFrame {
      */
     getFirstVisibleLine(options = {}) {
         if (!this.doc || !this.paginator?.metrics) return null;
+        const safeOpts = ensureObjectOptions(options);
         const m = this.paginator.metrics;
         return getFirstVisibleLine(this.doc, {
             viewportTop: 0,
@@ -1178,7 +771,7 @@ export class ChapterFrame {
             columnCount: m.columnCount,
             columnWidth: m.columnWidth,
             columnGap: m.columnGap,
-            ...options
+            ...safeOpts
         });
     }
 
@@ -1189,6 +782,7 @@ export class ChapterFrame {
      */
     getLastVisibleLine(options = {}) {
         if (!this.doc || !this.paginator?.metrics) return null;
+        const safeOpts = ensureObjectOptions(options);
         const m = this.paginator.metrics;
         return getLastVisibleLine(this.doc, {
             viewportTop: 0,
@@ -1198,7 +792,7 @@ export class ChapterFrame {
             columnCount: m.columnCount,
             columnWidth: m.columnWidth,
             columnGap: m.columnGap,
-            ...options
+            ...safeOpts
         });
     }
 
@@ -1209,9 +803,10 @@ export class ChapterFrame {
      */
     nextPage(options = {}) {
         if (!this.paginator) return { moved: false, atBoundary: 'end', currentPage: 0, totalPages: 1 };
-        const behavior = options.behavior || this._lastLayoutOptions?.transition;
+        const safeOpts = ensureObjectOptions(options);
+        const behavior = safeOpts.behavior || this._lastLayoutOptions?.transition;
         this._markProgrammaticScroll(behavior === 'smooth' ? 450 : 120);
-        return this.paginator.nextPage(options);
+        return this.paginator.nextPage(safeOpts);
     }
 
     /**
@@ -1221,9 +816,10 @@ export class ChapterFrame {
      */
     prevPage(options = {}) {
         if (!this.paginator) return { moved: false, atBoundary: 'start', currentPage: 0, totalPages: 1 };
-        const behavior = options.behavior || this._lastLayoutOptions?.transition;
+        const safeOpts = ensureObjectOptions(options);
+        const behavior = safeOpts.behavior || this._lastLayoutOptions?.transition;
         this._markProgrammaticScroll(behavior === 'smooth' ? 450 : 120);
-        return this.paginator.prevPage(options);
+        return this.paginator.prevPage(safeOpts);
     }
 
     /**
@@ -1284,11 +880,8 @@ export class ChapterFrame {
         this._mountToken++;
         this._maskedBottomPx = 0;
         this._isMountingPipeline = false;
-        this._clearNativeScrollSettleTimer();
-        if (this._lateImageSpacerTimer) {
-            clearTimeout(this._lateImageSpacerTimer);
-            this._lateImageSpacerTimer = null;
-        }
+        this._scrollWatcher.clearSettleTimer();
+        this._resourceLoader.clearLateTimer();
 
         if (this.hookBus && typeof this.hookBus.emitSync === 'function') {
             this.hookBus.emitSync('onFrameDestroy', {

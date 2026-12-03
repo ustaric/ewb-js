@@ -1,5 +1,6 @@
 /**
- * 🚀 EWB 차세대 확장형 EPUB 뷰어 코어 엔진 오케스트레이터 (EwbEngine)
+ * 🚀 EWB 차세대 확장형 EPUB 뷰어 코어 엔진 오케스트레이터 (EwbEngine - ESM Component Facade)
+ * - 🧩 [ESM 컴포넌트 파사드] core/engine/{engineThemeUtils, engineBookNavigationHelper, engineCoreHooks, engineNavigationController, engineDiagnosticsHelper} 단방향 조합
  * - 🧩 [Mod/Plugin 아키텍처] HookBus(중계소) + EngineContext(API 집합소) + engine.use(mod)/unuse(mod) 지원
  * - 🎨 [테마 API 분리] setTheme / getTheme로 userCss(폰트/문단)를 유지한 채 배경색·글자색·링크색 0ms 즉시 전환
  * - 🪟 [슬롯 통합] SlotController를 통해 single / triple 슬롯 모드 및 0ms 챕터 전환 기본 제공
@@ -9,7 +10,6 @@
  * - 📱 [네이티브 스크롤 정착 동기화] scrolled 모드 네이티브 스크롤 정착 시 1회 relocate 발행
  * - 🧭 [입력 출처(source) 계약] trigger(동작) + source(입력 장치/호출자)를 엔진 로그 및 relocate 이벤트에 일관 전달
  * - 📡 [온디맨드 진단 계약] diagnostics(기본 false) + setDiagnosticsEnabled / getDiagnosticsSnapshot / 'diagnostics' 이벤트 제공 (OFF 시 부하 0%)
- * - 🔬 [정밀 뷰포트 추적 로그] 이동 시 첫째/마지막 줄, 줄·문단 수, 상하좌우 여백, 상·하단 잘림 실측치 통합 출력
  * - 🎯 [전체 API 개방] 이동, 좌표/라인 측정, 재조판, 검색, CFI 코덱, 프레임 순회까지 외부 커스텀 API 100% 개방
  * 파일 경로: web/ewb-js/core/EwbEngine.js
  * @module ewb-js/core/EwbEngine
@@ -21,6 +21,15 @@ import { EngineContext } from './EngineContext.js';
 import { SlotController } from './SlotController.js';
 import { EpubParser } from '../parser/EpubParser.js';
 import { CfiCodec } from '../layout/CfiCodec.js';
+import {
+    normalizeThemeObject,
+    buildThemeCss,
+    normalizeLayoutOptions
+} from './engine/engineThemeUtils.js';
+import { searchBookSections } from './engine/engineBookNavigationHelper.js';
+import { registerDefaultCoreHooks } from './engine/engineCoreHooks.js';
+import { buildEngineDiagnosticsSnapshot } from './engine/engineDiagnosticsHelper.js';
+import { createEngineNavigationController } from './engine/engineNavigationController.js';
 
 export const EngineState = {
     IDLE: 'IDLE',
@@ -30,6 +39,15 @@ export const EngineState = {
     SUSPENDED: 'SUSPENDED',
     DESTROYED: 'DESTROYED'
 };
+
+/**
+ * 전달받은 옵션 인자가 순수 객체가 아닐 때 안전하게 빈 객체로 정규화합니다.
+ * @param {unknown} options
+ * @returns {Object}
+ */
+function ensureObjectOptions(options) {
+    return (options && typeof options === 'object') ? options : {};
+}
 
 /**
  * HTML5 표준 EPUB 뷰어 코어 엔진 클래스
@@ -56,14 +74,15 @@ export class EwbEngine {
      * @param {Object|null} [options.cfiCodec=null] - 커스텀 CFI 코덱 주입 (선택)
      */
     constructor(options = {}) {
-        if (!options.container) {
+        const opts = ensureObjectOptions(options);
+        if (!opts.container) {
             throw new Error('[EwbEngine] options.container DOM element is required.');
         }
 
-        this.container = options.container;
-        this.logger = (options.logger && typeof options.logger.child === 'function')
-            ? options.logger
-            : createLogger(options.logger || {});
+        this.container = opts.container;
+        this.logger = (opts.logger && typeof opts.logger.child === 'function')
+            ? opts.logger
+            : createLogger(opts.logger || {});
         this._log = this.logger.child('EwbEngine');
 
         this.state = EngineState.IDLE;
@@ -71,7 +90,7 @@ export class EwbEngine {
         this._isSuspended = false;
         this._openToken = 0;
 
-        this._diagnosticsEnabled = Boolean(options.diagnostics);
+        this._diagnosticsEnabled = Boolean(opts.diagnostics);
         this._diagTimings = {
             lastOpenMs: null,
             lastParseMs: null,
@@ -79,30 +98,30 @@ export class EwbEngine {
             lastGoToMs: null
         };
 
-        this._baseBackgroundColor = options.backgroundColor || 'transparent';
+        this._baseBackgroundColor = opts.backgroundColor || 'transparent';
         this._theme = null;
 
         this.layoutOptions = {
-            flow: options.flow === 'scrolled' ? 'scrolled' : 'paginated',
-            pageSpread: options.pageSpread || 'auto',
-            transition: options.transition === 'smooth' ? 'smooth' : 'instant',
-            skipLeadingBlankLines: Boolean(options.skipLeadingBlankLines),
-            mediaSnapMap: options.mediaSnapMap !== false,
-            fontSize: Number(options.fontSize || 16),
-            lineHeight: Number(options.lineHeight || 1.4),
-            marginTop: Number(options.margins?.top ?? options.marginTop ?? 40),
-            marginBottom: Number(options.margins?.bottom ?? options.marginBottom ?? 40),
-            marginLeft: Number(options.margins?.left ?? options.marginLeft ?? 48),
-            marginRight: Number(options.margins?.right ?? options.marginRight ?? 48),
-            columnGap: Number(options.columnGap ?? 40),
+            flow: opts.flow === 'scrolled' ? 'scrolled' : 'paginated',
+            pageSpread: opts.pageSpread || 'auto',
+            transition: opts.transition === 'smooth' ? 'smooth' : 'instant',
+            skipLeadingBlankLines: Boolean(opts.skipLeadingBlankLines),
+            mediaSnapMap: opts.mediaSnapMap !== false,
+            fontSize: Number(opts.fontSize || 16),
+            lineHeight: Number(opts.lineHeight || 1.4),
+            marginTop: Number(opts.margins?.top ?? opts.marginTop ?? 40),
+            marginBottom: Number(opts.margins?.bottom ?? opts.marginBottom ?? 40),
+            marginLeft: Number(opts.margins?.left ?? opts.marginLeft ?? 48),
+            marginRight: Number(opts.margins?.right ?? opts.marginRight ?? 48),
+            columnGap: Number(opts.columnGap ?? 40),
             backgroundColor: this._baseBackgroundColor,
             usableWidth: this._measureContainerSize().width,
             usableHeight: this._measureContainerSize().height
         };
-        this._userCss = options.userCss || '';
+        this._userCss = opts.userCss || '';
 
-        if (options.theme && typeof options.theme === 'object') {
-            this._applyThemeState(options.theme);
+        if (opts.theme && typeof opts.theme === 'object') {
+            this._applyThemeState(opts.theme);
         }
 
         // 1. 중계소(HookBus) & API 집합소(EngineContext) 초기화
@@ -110,8 +129,8 @@ export class EwbEngine {
         this.context = new EngineContext(this, this.hookBus, this.logger);
 
         // 2. 파서 · CFI 코덱 초기화 (주입 또는 기본 모듈)
-        this.parser = options.parser || new EpubParser({ logger: this.logger });
-        this.cfiCodec = options.cfiCodec || new CfiCodec();
+        this.parser = opts.parser || new EpubParser({ logger: this.logger });
+        this.cfiCodec = opts.cfiCodec || new CfiCodec();
 
         /** @type {Object|null} 파싱된 Book 객체 */
         this.book = null;
@@ -125,13 +144,12 @@ export class EwbEngine {
         /** @type {Map<string, Set<Function>>} */
         this._eventListeners = new Map();
 
-        // 3. 컨테이너 기본 스타일, 기본 내부 링크·테마·네이티브스크롤·GC 폴백, SlotController 구성
+        // 3. 컨테이너 기본 스타일, SlotController 및 내비게이션 컨트롤러·기본 코어 훅 구성
         this._prepareContainer();
-        this._registerDefaultCoreHooks();
 
         this.slots = new SlotController({
             container: this.container,
-            slotMode: options.slotMode === 'single' ? 'single' : 'triple',
+            slotMode: opts.slotMode === 'single' ? 'single' : 'triple',
             loadChapterHtml: (idx) => this._loadResolvedChapterHtml(idx),
             getSectionHref: (idx) => this.book?.sections?.[idx]?.href || '',
             getSpineCount: () => this.book?.sections?.length || 0,
@@ -150,9 +168,32 @@ export class EwbEngine {
             logger: this.logger
         });
 
-        // 4. ResizeObserver 자동 대응 (autoResize: false 시 외부 뷰포트 관리자에게 위임)
-        this._autoResize = options.autoResize !== false;
         this._lastObservedSize = this._measureContainerSize();
+
+        this._nav = createEngineNavigationController({
+            slots: this.slots,
+            cfiCodec: this.cfiCodec,
+            hookBus: this.hookBus,
+            log: this._log,
+            getBook: () => this.book,
+            getState: () => this.state,
+            getStateFlags: () => ({ isDestroyed: this._isDestroyed, isSuspended: this._isSuspended }),
+            getLayoutOptions: () => this.layoutOptions,
+            getEffectiveLayoutOptions: () => this._getEffectiveLayoutOptions(),
+            measureContainerSize: () => this._measureContainerSize(),
+            getLastObservedSize: () => this._lastObservedSize,
+            setLastObservedSize: (size) => { this._lastObservedSize = size; },
+            setState: (nextState) => this._setState(nextState),
+            emit: (eventName, detail) => this._emit(eventName, detail),
+            getClippingMetrics: () => this.getClippingMetrics(),
+            isDiagnosticsEnabled: () => this._diagnosticsEnabled,
+            setLastGoToMs: (ms) => { this._diagTimings.lastGoToMs = ms; }
+        });
+
+        this._registerDefaultCoreHooks();
+
+        // 4. ResizeObserver 자동 대응 (autoResize: false 시 외부 뷰포트 관리자에게 위임)
+        this._autoResize = opts.autoResize !== false;
         this._resizeTimer = null;
         this._resizeObserver = this._autoResize ? this._initResizeObserver() : null;
 
@@ -211,65 +252,23 @@ export class EwbEngine {
      * @returns {Object}
      */
     getDiagnosticsSnapshot() {
-        const slotSnap = this.slots?.getDiagnosticsSnapshot?.() || null;
-        const resolverStats = (typeof this.book?.resolver?.getStats === 'function')
-            ? this.book.resolver.getStats()
-            : null;
-
-        let listenerCount = 0;
-        this._eventListeners.forEach((set) => {
-            listenerCount += set.size;
-        });
-
-        let frameBlobCount = 0;
-        let frameTimerCount = 0;
-        const inspectFrame = (fSnap) => {
-            if (!fSnap || fSnap.isDestroyed) return;
-            if (fSnap.hasBlobUrl) frameBlobCount++;
-            if (fSnap.hasNativeScrollTimer) frameTimerCount++;
-            if (fSnap.hasLateImageTimer) frameTimerCount++;
-        };
-        if (slotSnap?.frames) {
-            inspectFrame(slotSnap.frames.prev);
-            inspectFrame(slotSnap.frames.current);
-            inspectFrame(slotSnap.frames.next);
-        }
-        for (const extFrame of this._externalFrames) {
-            if (extFrame && !extFrame.isDestroyed) {
-                inspectFrame(extFrame.getDiagnosticsSnapshot?.());
-            }
-        }
-
-        const domIframeCount = (this.container && typeof this.container.querySelectorAll === 'function')
-            ? this.container.querySelectorAll('iframe.ewb-chapter-frame').length
-            : 0;
-
-        const activeTimerCount = (this._resizeTimer ? 1 : 0)
-            + (slotSnap?.activeTimerCount || 0)
-            + frameTimerCount;
-
-        const resolverBlobCount = resolverStats ? Number(resolverStats.totalBlobCount || 0) : 0;
-        const activeBlobUrlCount = resolverBlobCount + frameBlobCount;
-
-        return {
+        return buildEngineDiagnosticsSnapshot({
             enabled: this._diagnosticsEnabled,
             state: this.state,
             isDestroyed: this._isDestroyed,
             isSuspended: this._isSuspended,
             openToken: this._openToken,
             installedModCount: this._installedMods.length,
-            eventListenerCount: listenerCount,
-            externalFrameCount: this._externalFrames.size,
-            domIframeCount,
+            eventListeners: this._eventListeners,
+            externalFrames: this._externalFrames,
+            container: this.container,
             hasResizeObserver: Boolean(this._resizeObserver),
             hasResizeTimer: Boolean(this._resizeTimer),
             ownsBookResources: this._ownsBookResources,
-            resolverStats,
-            slots: slotSnap,
-            activeTimerCount,
-            activeBlobUrlCount,
-            timings: this._diagnosticsEnabled ? { ...this._diagTimings } : null
-        };
+            book: this.book,
+            slots: this.slots,
+            diagTimings: this._diagTimings
+        });
     }
 
     /**
@@ -278,39 +277,21 @@ export class EwbEngine {
      * @private
      */
     _registerDefaultCoreHooks() {
-        this.hookBus.on('onFrameMount', (payload) => {
-            if (payload?.frame && typeof payload.frame.setThemeStyle === 'function') {
-                payload.frame.setThemeStyle(this.getThemeCss());
+        registerDefaultCoreHooks(this.hookBus, {
+            getThemeCss: () => this.getThemeCss(),
+            isDestroyed: () => this._isDestroyed,
+            isActiveState: () => this.state === EngineState.ACTIVE,
+            recordChapterMedia: (spineIndex, hasMedia) => this._chapterMediaCache.set(spineIndex, hasMedia),
+            goTo: (href, options) => this.goTo(href, options),
+            getCurrentFrame: () => this.slots.getCurrentFrame(),
+            getFlow: () => this.layoutOptions.flow,
+            emitRelocate: (trigger, source) => this._emitRelocate(trigger, source),
+            deleteExternalFrame: (frame) => {
+                if (this._externalFrames.has(frame)) {
+                    this._externalFrames.delete(frame);
+                }
             }
-        }, { priority: 999, name: 'ewb-default-theme-injector' });
-
-        this.hookBus.on('onFrameReady', (payload) => {
-            if (this._isDestroyed || !payload?.frame || payload.frame.isBaseline) return;
-            if (typeof payload.frame.hasMedia === 'function') {
-                this._chapterMediaCache.set(Number(payload.spineIndex), Boolean(payload.frame.hasMedia()));
-            }
-        }, { priority: 999, name: 'ewb-media-cache-tracker' });
-
-        this.hookBus.on('onLinkClick', (payload) => {
-            if (!payload || payload.isExternal || !payload.href) return;
-            const resolvedHref = this._resolveRelativeHref(payload.href, payload.chapterHref || '');
-            this.goTo(resolvedHref, { behavior: 'instant', source: 'internalLink' });
-            return { handled: true };
-        }, { priority: 999, name: 'ewb-default-link-handler' });
-
-        this.hookBus.on('onNativeScrollEnd', (payload) => {
-            if (this._isDestroyed || this.state !== EngineState.ACTIVE) return;
-            const currentFrame = this.slots.getCurrentFrame();
-            if (!payload?.frame || payload.frame !== currentFrame) return;
-            if (this.layoutOptions.flow !== 'scrolled') return;
-            this._emitRelocate('nativeScroll', 'nativeTouch');
-        }, { priority: 999, name: 'ewb-native-scroll-relocate' });
-
-        this.hookBus.on('onFrameDestroy', (payload) => {
-            if (payload?.frame && this._externalFrames.has(payload.frame)) {
-                this._externalFrames.delete(payload.frame);
-            }
-        }, { priority: 999, name: 'ewb-external-frame-gc' });
+        });
     }
 
     /**
@@ -319,27 +300,9 @@ export class EwbEngine {
      * @private
      */
     _applyThemeState(theme) {
-        if (!theme || typeof theme !== 'object' || Object.keys(theme).length === 0) {
-            this._theme = null;
-            this.layoutOptions.backgroundColor = this._baseBackgroundColor;
-            return;
-        }
-
-        const normalized = {
-            backgroundColor: String(theme.backgroundColor ?? theme.bg ?? '').trim(),
-            textColor: String(theme.textColor ?? theme.color ?? theme.fg ?? '').trim(),
-            linkColor: String(theme.linkColor ?? theme.link ?? '').trim(),
-            selectionColor: String(theme.selectionColor ?? theme.selection ?? '').trim()
-        };
-        const hasAny = Boolean(
-            normalized.backgroundColor
-            || normalized.textColor
-            || normalized.linkColor
-            || normalized.selectionColor
-        );
-
-        this._theme = hasAny ? normalized : null;
-        this.layoutOptions.backgroundColor = normalized.backgroundColor || this._baseBackgroundColor;
+        const normalized = normalizeThemeObject(theme, this._baseBackgroundColor);
+        this._theme = normalized.theme;
+        this.layoutOptions.backgroundColor = normalized.backgroundColor;
     }
 
     /**
@@ -348,60 +311,7 @@ export class EwbEngine {
      * @returns {string}
      */
     getThemeCss() {
-        const theme = this._theme;
-        if (!theme) return '';
-
-        const rules = [];
-        if (theme.backgroundColor || theme.textColor) {
-            rules.push(`
-                html, body {
-                    ${theme.backgroundColor ? `background-color: ${theme.backgroundColor} !important;` : ''}
-                    ${theme.textColor ? `color: ${theme.textColor} !important;` : ''}
-                }
-            `);
-        }
-        if (theme.backgroundColor) {
-            rules.push(`
-                body div:not(.tts-reading-highlight):not(.ewb-recovery-placeholder),
-                body p:not(.tts-reading-highlight),
-                body section:not(.ewb-recovery-placeholder),
-                body article, body main, body aside, body figure,
-                body table, body thead, body tbody, body tfoot, body tr, body th, body td,
-                body blockquote, body pre {
-                    background-color: transparent !important;
-                }
-            `);
-        }
-        if (theme.textColor) {
-            rules.push(`
-                body p, body div, body span, body li, body dt, body dd,
-                body blockquote, body pre, body code, body kbd, body samp,
-                body h1, body h2, body h3, body h4, body h5, body h6,
-                body em, body strong, body b, body i, body small, body sub, body sup,
-                body mark, body del, body ins, body cite, body q, body abbr, body dfn,
-                body table, body caption, body thead, body tbody, body tfoot, body tr, body th, body td,
-                body figure, body figcaption, body aside, body section, body article, body main,
-                body label, body legend, body summary, body details, body address,
-                body ruby, body rt, body rp {
-                    color: inherit !important;
-                }
-            `);
-        }
-        if (theme.linkColor) {
-            rules.push(`
-                a, a * {
-                    color: ${theme.linkColor} !important;
-                }
-            `);
-        }
-        if (theme.selectionColor) {
-            rules.push(`
-                ::selection {
-                    background: ${theme.selectionColor} !important;
-                }
-            `);
-        }
-        return rules.join('\n').trim();
+        return buildThemeCss(this._theme);
     }
 
     /**
@@ -412,25 +322,6 @@ export class EwbEngine {
     _trackExternalFrame(frame) {
         if (!frame || this._isDestroyed) return;
         this._externalFrames.add(frame);
-    }
-
-    /**
-     * 챕터 기준 상대 href(`../Text/ch2.xhtml#sec`)를 정규 경로로 해석합니다.
-     * @param {string} rawHref
-     * @param {string} [baseHref='']
-     * @returns {string}
-     * @private
-     */
-    _resolveRelativeHref(rawHref, baseHref = '') {
-        const trimmed = String(rawHref || '').trim();
-        if (!trimmed || trimmed.startsWith('#')) return trimmed;
-        try {
-            const cleanBase = String(baseHref || '').replace(/^\/+/, '');
-            const url = new URL(trimmed, `https://ewb.local/${cleanBase}`);
-            return `${url.pathname.replace(/^\/+/, '')}${url.hash || ''}`;
-        } catch (e) {
-            return trimmed;
-        }
     }
 
     /**
@@ -467,27 +358,7 @@ export class EwbEngine {
      * @private
      */
     _normalizeLayoutOptions(partial = {}) {
-        const { slotMode, margins, userCss, source, ...rest } = partial;
-        const normalized = { ...rest };
-        if (margins && typeof margins === 'object') {
-            if (margins.top !== undefined) normalized.marginTop = Number(margins.top);
-            if (margins.bottom !== undefined) normalized.marginBottom = Number(margins.bottom);
-            if (margins.left !== undefined) normalized.marginLeft = Number(margins.left);
-            if (margins.right !== undefined) normalized.marginRight = Number(margins.right);
-        }
-        if (normalized.flow !== undefined) {
-            normalized.flow = normalized.flow === 'scrolled' ? 'scrolled' : 'paginated';
-        }
-        if (normalized.transition !== undefined) {
-            normalized.transition = normalized.transition === 'smooth' ? 'smooth' : 'instant';
-        }
-        if (normalized.skipLeadingBlankLines !== undefined) {
-            normalized.skipLeadingBlankLines = Boolean(normalized.skipLeadingBlankLines);
-        }
-        if (normalized.mediaSnapMap !== undefined) {
-            normalized.mediaSnapMap = Boolean(normalized.mediaSnapMap);
-        }
-        return normalized;
+        return normalizeLayoutOptions(partial);
     }
 
     /** @private */
@@ -667,6 +538,7 @@ export class EwbEngine {
     async open(source, options = {}) {
         if (this._isDestroyed) throw new Error('[EwbEngine] Cannot open on destroyed engine');
 
+        const opts = ensureObjectOptions(options);
         const token = ++this._openToken;
         const tOpenStart = this._diagnosticsEnabled ? performance.now() : 0;
         const isPreParsedBook = Boolean(source && typeof source === 'object' && Array.isArray(source.sections) && !(source instanceof Blob));
@@ -742,8 +614,8 @@ export class EwbEngine {
             }
             this._setState(EngineState.READY);
 
-            if (options.autoMount !== false) {
-                await this.goTo(options.initialLocation ?? 0, { behavior: 'instant', source: 'open' });
+            if (opts.autoMount !== false) {
+                await this.goTo(opts.initialLocation ?? 0, { behavior: 'instant', source: 'open' });
                 if (this._isDestroyed || token !== this._openToken || this._isSuspended) {
                     if (!this._isDestroyed && this._diagnosticsEnabled) {
                         this._emitDiagnostics('engine', { kind: 'open:cancelled', token, stage: 'afterGoTo' });
@@ -761,7 +633,7 @@ export class EwbEngine {
                     token,
                     parseMs: this._diagTimings.lastParseMs,
                     durationMs: totalMs,
-                    autoMount: options.autoMount !== false
+                    autoMount: opts.autoMount !== false
                 });
             }
 
@@ -801,7 +673,8 @@ export class EwbEngine {
             return;
         }
 
-        const caller = options?.caller || 'EwbEngine:suspend';
+        const opts = ensureObjectOptions(options);
+        const caller = opts.caller || 'EwbEngine:suspend';
         const prevState = this.state;
 
         if (this._resizeTimer) {
@@ -833,7 +706,8 @@ export class EwbEngine {
             return;
         }
 
-        const caller = options?.caller || 'EwbEngine:resume';
+        const opts = ensureObjectOptions(options);
+        const caller = opts.caller || 'EwbEngine:resume';
         const prevState = this.state;
 
         this._setState(EngineState.ACTIVE);
@@ -866,7 +740,7 @@ export class EwbEngine {
      * @returns {Promise<string>}
      */
     async loadChapterHtml(spineIndex, options = {}) {
-        return this._loadResolvedChapterHtml(spineIndex, options);
+        return this._loadResolvedChapterHtml(spineIndex, ensureObjectOptions(options));
     }
 
     /**
@@ -883,8 +757,9 @@ export class EwbEngine {
         if (!this.book || !this.book.sections?.[spineIndex]) {
             throw new Error(`Invalid spineIndex: ${spineIndex}`);
         }
+        const opts = ensureObjectOptions(options);
         const section = this.book.sections[spineIndex];
-        const useResolved = options?.resolved !== false;
+        const useResolved = opts.resolved !== false;
         if (useResolved && typeof section.loadResolvedHtml === 'function') {
             return section.loadResolvedHtml();
         }
@@ -906,126 +781,7 @@ export class EwbEngine {
      * @returns {Promise<Object|null>} 이동 후 현재 위치 스냅샷
      */
     async goTo(target, options = {}) {
-        if (this._isDestroyed || !this.book) return null;
-
-        const tGoToStart = this._diagnosticsEnabled ? performance.now() : 0;
-
-        if (this.state === EngineState.SUSPENDED || this._isSuspended) {
-            this._setState(EngineState.READY);
-        }
-
-        const behavior = options.behavior || 'instant';
-        const source = options.source || 'api';
-        let targetSpine = 0;
-        let resolvedRangeOrEl = null;
-
-        // 1. 숫자 섹션 인덱스
-        if (typeof target === 'number') {
-            targetSpine = target;
-        }
-        // 2. 객체 { spineIndex | index, anchor }
-        else if (target && typeof target === 'object') {
-            targetSpine = Number(target.spineIndex ?? target.index ?? 0);
-            resolvedRangeOrEl = target.anchor || null;
-        }
-        // 3. 문자열: EPUB CFI vs href#anchor
-        else if (typeof target === 'string') {
-            const trimmed = target.trim();
-            if (trimmed.startsWith('epubcfi(')) {
-                const decoded = this.cfiCodec.parse(trimmed, this.book);
-                targetSpine = Number(decoded?.spineIndex ?? 0);
-                resolvedRangeOrEl = (doc) => this.cfiCodec.resolveRangeInDocument(decoded, doc);
-            } else {
-                const matched = this._resolveHrefTarget(trimmed);
-                targetSpine = matched.spineIndex;
-                if (matched.anchorId) {
-                    const id = matched.anchorId;
-                    resolvedRangeOrEl = (doc) => {
-                        const byId = doc.getElementById(id);
-                        if (byId) return byId;
-                        try {
-                            const escaped = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
-                                ? CSS.escape(id)
-                                : id.replace(/["\\]/g, '\\$&');
-                            return doc.querySelector(`[name="${escaped}"]`);
-                        } catch (e) {
-                            return null;
-                        }
-                    };
-                }
-            }
-        }
-
-        const frame = await this.slots.mountChapter(targetSpine, 'start');
-        if (!frame || this._isDestroyed || this._isSuspended) return null;
-
-        let resolvedDomTarget = null;
-        if (resolvedRangeOrEl && frame.doc) {
-            resolvedDomTarget = typeof resolvedRangeOrEl === 'function'
-                ? resolvedRangeOrEl(frame.doc)
-                : resolvedRangeOrEl;
-            if (resolvedDomTarget) {
-                frame.scrollToTarget(resolvedDomTarget, behavior);
-            }
-        }
-
-        // 마운트 대기 중 컨테이너 크기가 변했다면 최신 크기로 보정 후 ACTIVE 전환
-        const currSize = this._measureContainerSize();
-        if (currSize.width !== this._lastObservedSize.width || currSize.height !== this._lastObservedSize.height) {
-            this._lastObservedSize = currSize;
-            this.slots.relayoutAll(this._getEffectiveLayoutOptions(), this._userCss, resolvedDomTarget);
-        }
-
-        frame.syncViewportClipMask({ enabled: behavior !== 'smooth' });
-        this._setState(EngineState.ACTIVE);
-        this._emit('load', { spineIndex: frame.spineIndex, doc: frame.doc, frame });
-        const loc = this._emitRelocate('goTo', source);
-        if (this._diagnosticsEnabled) {
-            this._diagTimings.lastGoToMs = Number((performance.now() - tGoToStart).toFixed(1));
-        }
-        return loc;
-    }
-
-    /** @private */
-    _resolveHrefTarget(rawHref) {
-        const trimmed = String(rawHref || '').trim();
-        if (trimmed.startsWith('#')) {
-            let anchorId = trimmed.slice(1);
-            try { anchorId = decodeURIComponent(anchorId); } catch (e) {}
-            const currentIdx = this.slots.getCurrentFrame()?.spineIndex ?? 0;
-            return { spineIndex: Math.max(0, currentIdx), anchorId };
-        }
-
-        if (typeof this.book?.resolveHref === 'function') {
-            let decodedHref = trimmed;
-            try { decodedHref = decodeURIComponent(trimmed); } catch (e) {}
-            const resolved = this.book.resolveHref(trimmed) || this.book.resolveHref(decodedHref);
-            if (resolved && Number.isInteger(resolved.index)) {
-                let anchorId = resolved.anchor || '';
-                try { anchorId = decodeURIComponent(anchorId); } catch (e) {}
-                return { spineIndex: Math.max(0, resolved.index), anchorId };
-            }
-        }
-
-        const [pathPart, rawAnchorId] = trimmed.split('#');
-        let decodedPath = pathPart || '';
-        let anchorId = rawAnchorId || '';
-        try { decodedPath = decodeURIComponent(decodedPath); } catch (e) {}
-        try { anchorId = decodeURIComponent(anchorId); } catch (e) {}
-
-        const cleanTarget = decodedPath.split('?')[0].replace(/^(OEBPS|EPUB|OPS)\//i, '').toLowerCase();
-        const filename = cleanTarget.split('/').pop();
-
-        const sections = this.book?.sections || [];
-        let idx = sections.findIndex((s) => {
-            const secPath = (s.href || '').replace(/^(OEBPS|EPUB|OPS)\//i, '').toLowerCase();
-            return secPath === cleanTarget || (filename && secPath.split('/').pop() === filename);
-        });
-
-        if (idx < 0 && this.slots.getCurrentFrame()) {
-            idx = this.slots.getCurrentFrame().spineIndex;
-        }
-        return { spineIndex: Math.max(0, idx), anchorId };
+        return this._nav.goTo(target, options);
     }
 
     /**
@@ -1035,22 +791,7 @@ export class EwbEngine {
      * @returns {Promise<Object|null>}
      */
     async nextPage(options = {}) {
-        const frame = this.slots.getCurrentFrame();
-        if (!frame || this._isDestroyed || this._isSuspended) return null;
-
-        const behavior = options.behavior || this.layoutOptions.transition;
-        const source = options.source || 'api';
-        const res = frame.nextPage(options);
-        if (!res.moved && res.atBoundary === 'end') {
-            const nextFrame = await this.slots.moveChapter('next', { initialPosition: 'start' });
-            if (!nextFrame || this._isDestroyed || this._isSuspended) return null;
-            nextFrame.syncViewportClipMask({ enabled: true });
-            this._emit('chapterChange', { spineIndex: nextFrame.spineIndex, direction: 'next', frame: nextFrame });
-            this._emit('load', { spineIndex: nextFrame.spineIndex, doc: nextFrame.doc, frame: nextFrame });
-        } else {
-            frame.syncViewportClipMask({ enabled: behavior !== 'smooth' });
-        }
-        return this._emitRelocate('nextPage', source);
+        return this._nav.nextPage(options);
     }
 
     /**
@@ -1060,22 +801,7 @@ export class EwbEngine {
      * @returns {Promise<Object|null>}
      */
     async prevPage(options = {}) {
-        const frame = this.slots.getCurrentFrame();
-        if (!frame || this._isDestroyed || this._isSuspended) return null;
-
-        const behavior = options.behavior || this.layoutOptions.transition;
-        const source = options.source || 'api';
-        const res = frame.prevPage(options);
-        if (!res.moved && res.atBoundary === 'start') {
-            const prevFrame = await this.slots.moveChapter('prev', { initialPosition: 'end' });
-            if (!prevFrame || this._isDestroyed || this._isSuspended) return null;
-            prevFrame.syncViewportClipMask({ enabled: true });
-            this._emit('chapterChange', { spineIndex: prevFrame.spineIndex, direction: 'prev', frame: prevFrame });
-            this._emit('load', { spineIndex: prevFrame.spineIndex, doc: prevFrame.doc, frame: prevFrame });
-        } else {
-            frame.syncViewportClipMask({ enabled: behavior !== 'smooth' });
-        }
-        return this._emitRelocate('prevPage', source);
+        return this._nav.prevPage(options);
     }
 
     /**
@@ -1086,15 +812,7 @@ export class EwbEngine {
      * @returns {Promise<Object|null>}
      */
     async nextChapter(options = {}) {
-        if (this._isDestroyed || this._isSuspended) return null;
-        const initialPosition = options.position === 'end' ? 'end' : 'start';
-        const source = options.source || 'api';
-        const nextFrame = await this.slots.moveChapter('next', { initialPosition });
-        if (!nextFrame || this._isDestroyed || this._isSuspended) return null;
-        nextFrame.syncViewportClipMask({ enabled: true });
-        this._emit('chapterChange', { spineIndex: nextFrame.spineIndex, direction: 'next', frame: nextFrame });
-        this._emit('load', { spineIndex: nextFrame.spineIndex, doc: nextFrame.doc, frame: nextFrame });
-        return this._emitRelocate('nextChapter', source);
+        return this._nav.nextChapter(options);
     }
 
     /**
@@ -1105,15 +823,7 @@ export class EwbEngine {
      * @returns {Promise<Object|null>}
      */
     async prevChapter(options = {}) {
-        if (this._isDestroyed || this._isSuspended) return null;
-        const initialPosition = options.position === 'end' ? 'end' : 'start';
-        const source = options.source || 'api';
-        const prevFrame = await this.slots.moveChapter('prev', { initialPosition });
-        if (!prevFrame || this._isDestroyed || this._isSuspended) return null;
-        prevFrame.syncViewportClipMask({ enabled: true });
-        this._emit('chapterChange', { spineIndex: prevFrame.spineIndex, direction: 'prev', frame: prevFrame });
-        this._emit('load', { spineIndex: prevFrame.spineIndex, doc: prevFrame.doc, frame: prevFrame });
-        return this._emitRelocate('prevChapter', source);
+        return this._nav.prevChapter(options);
     }
 
     /**
@@ -1124,16 +834,7 @@ export class EwbEngine {
      * @returns {{ moved: boolean, currentPage: number, totalPages: number }|null}
      */
     goToPage(pageIndex, behaviorOrOptions, extraOptions = {}) {
-        const frame = this.slots.getCurrentFrame();
-        if (!frame || this._isDestroyed || this._isSuspended) return null;
-        const isObj = behaviorOrOptions && typeof behaviorOrOptions === 'object';
-        const requestedBehavior = isObj ? behaviorOrOptions.behavior : behaviorOrOptions;
-        const source = (isObj ? behaviorOrOptions.source : extraOptions?.source) || 'api';
-        const effectiveBehavior = requestedBehavior || this.layoutOptions.transition;
-        const res = frame.goToPage(pageIndex, effectiveBehavior);
-        frame.syncViewportClipMask({ enabled: effectiveBehavior !== 'smooth' });
-        if (res?.moved) this._emitRelocate('goToPage', source);
-        return res;
+        return this._nav.goToPage(pageIndex, behaviorOrOptions, extraOptions);
     }
 
     /**
@@ -1143,13 +844,7 @@ export class EwbEngine {
      * @returns {{ moved: boolean, currentPage: number, totalPages: number }|null}
      */
     goToEnd(options = {}) {
-        const frame = this.slots.getCurrentFrame();
-        if (!frame || this._isDestroyed || this._isSuspended) return null;
-        const source = options?.source || 'api';
-        const res = frame.goToEnd();
-        frame.syncViewportClipMask({ enabled: true });
-        if (res?.moved) this._emitRelocate('goToEnd', source);
-        return res;
+        return this._nav.goToEnd(options);
     }
 
     /**
@@ -1160,15 +855,7 @@ export class EwbEngine {
      * @returns {{ success: boolean, currentPage: number, totalPages: number }|null}
      */
     scrollToTarget(target, behaviorOrOptions = 'instant', extraOptions = {}) {
-        const frame = this.slots.getCurrentFrame();
-        if (!frame || this._isDestroyed || this._isSuspended) return null;
-        const isObj = behaviorOrOptions && typeof behaviorOrOptions === 'object';
-        const behavior = isObj ? (behaviorOrOptions.behavior || 'instant') : (behaviorOrOptions || 'instant');
-        const source = (isObj ? behaviorOrOptions.source : extraOptions?.source) || 'api';
-        const res = frame.scrollToTarget(target, behavior);
-        frame.syncViewportClipMask({ enabled: behavior !== 'smooth' });
-        if (res?.success) this._emitRelocate('scrollToTarget', source);
-        return res;
+        return this._nav.scrollToTarget(target, behaviorOrOptions, extraOptions);
     }
 
     /**
@@ -1180,16 +867,7 @@ export class EwbEngine {
      * @returns {{ moved: boolean, atBoundary: 'start'|'end'|null }}
      */
     scrollByPixels(deltaPx, behaviorOrOptions = 'instant', extraOptions = {}) {
-        const frame = this.slots.getCurrentFrame();
-        if (!frame || this._isDestroyed || this._isSuspended) return { moved: false, atBoundary: null };
-        const isObj = behaviorOrOptions && typeof behaviorOrOptions === 'object';
-        const behavior = isObj ? (behaviorOrOptions.behavior || 'instant') : (behaviorOrOptions || 'instant');
-        const source = (isObj ? behaviorOrOptions.source : extraOptions?.source) || 'api';
-        const silentRelocate = Boolean(isObj ? behaviorOrOptions.silentRelocate : extraOptions?.silentRelocate);
-        const res = frame.scrollByPixels(deltaPx, behavior);
-        frame.syncViewportClipMask({ enabled: false });
-        if (res.moved && !silentRelocate) this._emitRelocate('scrollByPixels', source);
-        return res;
+        return this._nav.scrollByPixels(deltaPx, behaviorOrOptions, extraOptions);
     }
 
     /**
@@ -1200,9 +878,7 @@ export class EwbEngine {
      * @returns {{ moved: boolean, atBoundary: 'start'|'end'|null }}
      */
     scrollByLines(lineCount = 1, behaviorOrOptions = 'instant', extraOptions = {}) {
-        const frame = this.slots.getCurrentFrame();
-        const lineH = frame?.paginator?.metrics?.exactLineHeightPx || 24;
-        return this.scrollByPixels(Number(lineCount) * lineH, behaviorOrOptions, extraOptions);
+        return this._nav.scrollByLines(lineCount, behaviorOrOptions, extraOptions);
     }
 
     /**
@@ -1211,21 +887,22 @@ export class EwbEngine {
      */
     setLayoutOptions(partialOptions = {}) {
         if (this._isDestroyed) return;
-        if (partialOptions.slotMode) {
-            this.slots.setSlotMode(partialOptions.slotMode);
+        const opts = ensureObjectOptions(partialOptions);
+        if (opts.slotMode) {
+            this.slots.setSlotMode(opts.slotMode);
         }
-        if (partialOptions.userCss !== undefined) {
-            this._userCss = partialOptions.userCss || '';
+        if (opts.userCss !== undefined) {
+            this._userCss = opts.userCss || '';
             this.slots.forEachFrame((frame) => frame.setUserStyle(this._userCss));
         }
-        const normalized = this._normalizeLayoutOptions(partialOptions);
+        const normalized = this._normalizeLayoutOptions(opts);
         if (normalized.backgroundColor !== undefined) {
             this._baseBackgroundColor = normalized.backgroundColor || 'transparent';
         }
         Object.assign(this.layoutOptions, normalized);
         this._syncContainerBackground();
         if (this.state === EngineState.ACTIVE) {
-            this.relayout({ source: partialOptions.source || 'setLayoutOptions' });
+            this.relayout({ source: opts.source || 'setLayoutOptions' });
         }
     }
 
@@ -1287,8 +964,9 @@ export class EwbEngine {
      */
     relayout(options = {}) {
         if (this._isDestroyed || this._isSuspended) return;
+        const opts = ensureObjectOptions(options);
         const diagActive = this._diagnosticsEnabled;
-        const relayoutSource = options?.source || 'relayout';
+        const relayoutSource = opts.source || 'relayout';
         const tRelayoutStart = diagActive ? performance.now() : 0;
         if (diagActive) {
             this._emitDiagnostics('engine', { kind: 'relayout:start', source: relayoutSource });
@@ -1345,128 +1023,19 @@ export class EwbEngine {
     }
 
     /**
-     * 현재 독서 위치 스냅샷, 첫/끝 줄·문단/줄 수·여백·잘림 추적 로그 및 CFI를 산출하고 relocate 이벤트를 발행합니다.
-     * @param {string} [trigger='internal'] - 엔진 내부 실행 액션 식별자
-     * @param {string} [source='engine'] - 외부 호출자 / 입력 장치 식별자
+     * 현재 독서 위치 스냅샷 및 relocate 이벤트를 발행합니다.
+     * @param {string} [trigger='internal']
+     * @param {string} [source='engine']
      * @returns {Object|null}
      * @private
      */
     _emitRelocate(trigger = 'internal', source = 'engine') {
-        const loc = this.getCurrentLocation();
-        if (!loc) return null;
-
-        const clip = this.getClippingMetrics();
-        const frame = this.slots.getCurrentFrame();
-        const m = frame?.paginator?.metrics || this._getEffectiveLayoutOptions();
-        const padT = m.paddingTop ?? this.layoutOptions.marginTop;
-        const padB = m.paddingBottom ?? this.layoutOptions.marginBottom;
-        const padL = m.paddingLeft ?? this.layoutOptions.marginLeft;
-        const padR = m.paddingRight ?? this.layoutOptions.marginRight;
-        const firstText = (loc.firstLine?.text || '').replace(/\s+/g, ' ').trim().slice(0, 22);
-        const lastText = (loc.lastLine?.text || '').replace(/\s+/g, ' ').trim().slice(0, 22);
-
-        if (clip) {
-            this._log.trace({
-                action: 'pageView',
-                caller: `EwbEngine:${trigger}(${source})`,
-                state: `${this.layoutOptions.flow} ch=${loc.spineIndex} p=${loc.page + 1}/${loc.totalPages}`,
-                delta: `first="${firstText}" | last="${lastText}" | lines=${clip.visibleLineCount}(full=${clip.fullLineCount}), paragraphs=${clip.paragraphCount} | margins(T:${padT} B:${padB} L:${padL} R:${padR})`,
-                result: `topCut=${clip.topCutPx}px, rawBottomCut=${clip.rawBottomCutPx}px, masked=${clip.maskedBottomPx}px, visibleBottomCut=${clip.visibleBottomCutPx}px`
-            });
-        }
-
-        this.hookBus.emitSync('onRelocate', { ...loc, trigger, source }, { stopOnHandled: false });
-        this._emit('relocate', { ...loc, trigger, source });
-        return loc;
+        return this._nav.emitRelocate(trigger, source);
     }
 
     /** 현재 위치 상세 정보(챕터, 페이지, 진행률, CFI, 첫/끝 줄)를 반환합니다. */
     getCurrentLocation() {
-        const frame = this.slots.getCurrentFrame();
-        if (!frame) return null;
-
-        const metrics = frame.getMetrics();
-        const spineCount = Math.max(1, this.book?.sections?.length || 1);
-        const isLastChapterEnd = frame.spineIndex >= spineCount - 1 && Boolean(metrics.atEnd);
-        const chapterFraction = isLastChapterEnd
-            ? 1
-            : (metrics.totalPages > 0 ? (metrics.currentPage / metrics.totalPages) : 0);
-        const fraction = Math.min(1, Math.max(0, (frame.spineIndex + chapterFraction) / spineCount));
-
-        const firstLine = frame.getFirstVisibleLine({ resolveLineText: true });
-        const lastLine = frame.getLastVisibleLine({ resolveLineText: true });
-
-        let cfi = '';
-        if (frame.doc && firstLine?.node) {
-            try {
-                const range = frame.doc.createRange();
-                range.setStart(firstLine.node, firstLine.startOffset || 0);
-                if (lastLine?.node) {
-                    range.setEnd(lastLine.node, lastLine.endOffset ?? lastLine.startOffset ?? 0);
-                } else {
-                    range.collapse(true);
-                }
-                cfi = this.cfiCodec.fromRange(frame.spineIndex, range, frame.doc, this.book);
-                range.detach();
-            } catch (e) {}
-        }
-
-        const tocItem = this._findTocItemForSpine(frame.spineIndex);
-
-        return {
-            spineIndex: frame.spineIndex,
-            href: frame.href,
-            tocItem,
-            page: metrics.currentPage,
-            totalPages: metrics.totalPages,
-            atStart: metrics.atStart,
-            atEnd: metrics.atEnd,
-            fraction,
-            cfi,
-            firstLine,
-            lastLine
-        };
-    }
-
-    /**
-     * 전체 경로 일치 우선 ➔ 파일명 일치 ➔ 역방향 소유 스파인 탐색 순으로 현재 챕터의 TOC 항목을 찾습니다.
-     * @private
-     */
-    _findTocItemForSpine(spineIndex) {
-        const toc = this.book?.toc || [];
-        const sections = this.book?.sections || [];
-        if (toc.length === 0 || sections.length === 0) return null;
-
-        const flatToc = [];
-        const walk = (items) => {
-            for (const item of items) {
-                if (!item) continue;
-                const cleanPath = (item.href || '').split('#')[0].replace(/^\/+/, '').toLowerCase();
-                const fileName = cleanPath.split('/').pop();
-                flatToc.push({ item, cleanPath, fileName });
-                if (Array.isArray(item.subitems) && item.subitems.length > 0) {
-                    walk(item.subitems);
-                }
-            }
-        };
-        walk(toc);
-
-        const safeIdx = Math.min(sections.length - 1, Math.max(0, Number(spineIndex) || 0));
-        for (let idx = safeIdx; idx >= 0; idx--) {
-            const secPath = (sections[idx]?.href || '').split('#')[0].replace(/^\/+/, '').toLowerCase();
-            if (!secPath) continue;
-
-            const exactMatch = flatToc.find((entry) => entry.cleanPath === secPath);
-            if (exactMatch) return exactMatch.item;
-
-            const secFile = secPath.split('/').pop();
-            if (secFile) {
-                const fileMatch = flatToc.find((entry) => entry.fileName === secFile);
-                if (fileMatch) return fileMatch.item;
-            }
-        }
-
-        return null;
+        return this._nav.getCurrentLocation();
     }
 
     /**
@@ -1474,42 +1043,14 @@ export class EwbEngine {
      * @param {string} query - 검색어
      * @yields {{ spineIndex: number, cfi: string, excerpt: string }}
      */
-    async *search(query) {
-        const q = String(query || '').replace(/\s+/g, ' ').trim();
-        if (!q || !this.book?.sections) return;
-        const lowerQ = q.toLowerCase();
-        const step = Math.max(1, lowerQ.length);
-
-        for (let i = 0; i < this.book.sections.length; i++) {
-            if (this._isDestroyed) return;
-            const html = await this._loadResolvedChapterHtml(i, { resolved: false }).catch(() => '');
-            if (!html) continue;
-
-            const blockSpacedHtml = html.replace(/<\/(p|div|h[1-6]|li|tr|td|th|blockquote|section|article)\s*>|<br\s*\/?>/gi, '</$1> ');
-            const parser = new DOMParser();
-            const doc = parser.parseFromString(blockSpacedHtml, 'text/html');
-            const text = (doc.body?.textContent || '').replace(/\s+/g, ' ').trim();
-            if (!text) continue;
-
-            const lowerText = text.toLowerCase();
-            let searchFrom = 0;
-            let countInChapter = 0;
-
-            while (searchFrom <= lowerText.length - lowerQ.length && countInChapter < 25) {
-                const idx = lowerText.indexOf(lowerQ, searchFrom);
-                if (idx === -1) break;
-
-                const start = Math.max(0, idx - 25);
-                const end = Math.min(text.length, idx + q.length + 35);
-                yield {
-                    spineIndex: i,
-                    cfi: this.cfiCodec.buildSectionCfi(i, this.book),
-                    excerpt: text.slice(start, end).trim()
-                };
-                countInChapter++;
-                searchFrom = idx + step;
-            }
-        }
+    search(query) {
+        return searchBookSections({
+            query,
+            book: this.book,
+            cfiCodec: this.cfiCodec,
+            loadRawHtml: (idx) => this._loadResolvedChapterHtml(idx, { resolved: false }),
+            isDestroyed: () => this._isDestroyed
+        });
     }
 
     // === 외부 커스텀용 개방 조회 & CFI 유틸 API ===
@@ -1651,7 +1192,7 @@ export class EwbEngine {
      */
     resolveCfi(cfiString, doc = this.getActiveDocument(), options = {}) {
         const parsed = this.cfiCodec.parse(cfiString, this.book);
-        return this.cfiCodec.resolveRangeInDocument(parsed, doc, options);
+        return this.cfiCodec.resolveRangeInDocument(parsed, doc, ensureObjectOptions(options));
     }
 
     /**

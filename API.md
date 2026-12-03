@@ -14,12 +14,12 @@
 
 ## 1. 아키텍처 개요 & 진입점
 
-`ewb-js`는 독립 `iframe` 기반의 순수 뷰어 엔진(`EwbEngine`) 위에 라이프사이클 중계소(`HookBus`)와 공식 API 집합소(`EngineContext`)를 두어 외부 모드를 조립하는 구조입니다.
+`ewb-js`는 독립 `iframe` 기반의 순수 뷰어 엔진(`EwbEngine`) 위에 라이프사이클 중계소(`HookBus`)와 공식 API 집합소(`EngineContext`)를 두어 외부 모드를 조립하는 구조입니다. (`EwbEngine`과 `ChapterFrame` 내부 구현은 공개 계약을 유지한 채 각각 `core/engine/*` 및 `core/frame/*` ESM 컴포넌트 파사드로 모듈 분리되어 있습니다.)
 
     Host App / UI
       ├── createEpubEngine({ container, mods, ... }) / new EwbEngine(options)
       │     ├── SlotController (single / triple 챕터 슬롯 및 0ms 전환)
-      │     │     └── ChapterFrame (독립 iframe · PaginatorLayout · ViewportSnap)
+      │     │     └── ChapterFrame (독립 iframe · PaginatorLayout · ViewportSnap · core/frame/*)
       │     ├── HookBus (12대 라이프사이클 훅 중계소)
       │     └── EngineContext (Mod 전용 공식 API 집합소 + registerApi 레지스트리)
       ├── Standalone Exports (ZipReader, EpubParser, ResourceResolver, CfiCodec, PaginatorLayout, ViewportSnap, LayoutTraceReporter)
@@ -539,6 +539,7 @@
 | 구분 | 항목 | 내용 및 권장 전환 방법 |
 | :--- | :--- | :--- |
 | **기존 API 유지** | `EwbEngine` 기본 메서드 · 이벤트 · `HookBus` 기존 훅 | `open`, `goTo`, `nextPage`, `prevPage`, `setLayoutOptions`, `setUserCss`, `search`, `load`/`relocate` 이벤트 및 `behavior` 문자열 인자 계약 그대로 유지 |
+| **내부 구조 & 안정화** | `EwbEngine` / `ChapterFrame` ESM 컴포넌트 파사드 분리 · `null` 옵션 방어 | `EwbEngine` ➔ `core/engine/*` 5개 컴포넌트, `ChapterFrame` ➔ `core/frame/*` 4개 컴포넌트로 내부 모듈화 (공개·내부 계약 100% 유지) 및 옵션 객체 `null` 전달 시 안전 정규화 보강 |
 | **신규 API 추가** | 입력 출처(`source`) 전파 계약 · `onNativeScrollEnd` 훅 | 이동·스크롤·재조판 메서드에 `{ source }` 전달 시 `EwbEngine` 로그와 `relocate` / `onRelocate` payload에 `trigger`와 함께 `source` 제공 (`goToPage`/`scrollToTarget`/`scrollByPixels`/`scrollByLines`는 기존 `behavior` 문자열 2번째 인자와 `{ behavior, source }` 객체 및 3번째 인자 `extraOptions` 모두 수용), `scrolled` 네이티브 스크롤 정착 시 `onNativeScrollEnd` 발행 (`HookBus` 총 12대 훅) |
 | **신규 API 추가** | 온디맨드 진단 API 계약 · 엔진 리소스 스냅샷 · `'diagnostics'` 이벤트 | `EwbEngine({ diagnostics = false })` 옵션 추가, `setDiagnosticsEnabled(bool)` / `isDiagnosticsEnabled()` / `getDiagnosticsSnapshot()` (`EngineContext` 위임 포함), `ResourceResolver.getStats()` 제공, `diagnostics: true` 시 마운트 4구간 타이밍(`onFrameReady.timings`), 재조판 소요시간(`onRelayout.durationMs`), 오픈·재조판·슬롯 토큰 경합 `'diagnostics'` 이벤트 발행 (OFF 시 오버헤드 0% 보장) |
 | **신규 API 추가** | 부트스트랩 & 테마 & 계측 & CFI 유틸 API | `createEpubEngine({ mods })`, `autoResize` 옵션, `setTheme`/`getTheme`/`getThemeCss`, `getClippingMetrics`, `ctx.getLayoutSnapshot`, `ctx.measurePureBaseline`, `ctx.loadChapterHtml`, `ctx.getContainer`, `ctx.getState`, `ctx.unuse`, `ctx.listApis`, `compareCfiStart`/`isSameCfiStart` |

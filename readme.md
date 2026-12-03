@@ -2,13 +2,13 @@
 
 표준 HTML5 DOM, CSS Multi-column, Shadow-free 독립 iframe 격리 및 3-슬롯(Triple Slot) 0ms 챕터 전환을 제공하는 모듈형 웹 EPUB 뷰어 코어 엔진입니다.
 
-코어 엔진(`EwbEngine`)은 순수 파싱·조판·페이지/챕터 전환만 담당하며, 테마·단축키·번역·TTS·자동 스크롤·진단 같은 모든 애플리케이션 기능은 `HookBus`와 `EngineContext`를 통해 외부 플러그인(`Mod`)으로 조립해 사용합니다.
+코어 엔진(`EwbEngine`)은 순수 파싱·조판·페이지/챕터 전환만 담당하며, 테마·단축키·번역·TTS·자동 스크롤·진단 같은 모든 애플리케이션 기능은 `HookBus`와 `EngineContext`를 통해 외부 플러그인(`Mod`)으로 조립해 사용합니다. (`EwbEngine`과 `ChapterFrame` 내부 구현은 공개 계약을 그대로 유지한 채 각각 `core/engine/*` · `core/frame/*` ESM 컴포넌트 파사드로 구조화되어 있습니다.)
 
 ---
 
 ## 주요 특징
 
-- **독립 iframe 격리 렌더링 (`ChapterFrame`)**: 각 챕터(Spine)를 독립 iframe으로 마운트해 챕터 간 CSS 오염을 막고 표준 EPUB CFI 무결성을 유지합니다. 프롤로그/루트 `<html>` 태그 기반 XHTML 판별과 `parsererror` 감지 시 `text/html` 1회 자가 폴백, `abort` 시 대기 중 로드의 즉시 해제, 백그라운드 탭 `requestAnimationFrame` 타임아웃 상한 및 지연 이미지 `Spacer`/스냅 맵 재동기화를 내장합니다.
+- **독립 iframe 격리 렌더링 (`ChapterFrame`)**: 각 챕터(Spine)를 독립 iframe으로 마운트해 챕터 간 CSS 오염을 막고 표준 EPUB CFI 무결성을 유지합니다. 프롤로그/루트 `<html>` 태그 기반 XHTML 판별과 `parsererror` 감지 시 `text/html` 1회 자가 폴백, `abort` 시 대기 중 로드의 즉시 해제, 백그라운드 탭 `requestAnimationFrame` 타임아웃 상한, 지연 이미지 `Spacer`/스냅 맵 재동기화 및 옵션 객체 `null` 안전 정규화를 내장합니다.
 - **단일 / 트리플 슬롯 전환 & 경합 방어 (`SlotController`)**: `slotMode: 'triple'`(현재 ± 1 챕터 유휴 사전 조판으로 0ms 전환)과 경량 `'single'` 모드를 생성자나 런타임에서 자유롭게 전환할 수 있으며, 프리로드 실패 프레임 즉시 회수·`FAILED` 프레임 재사용 차단·승격 중 프레임 보호·`_transitionToken` 기반 동시 전환 락 방어·마운트 중 대기 슬롯 설정 동기화를 내장합니다. 또한 `EwbEngine.suspend()` / `resume()`(`EngineState.SUSPENDED`)과 연동되어 절전 전환 시 프리로드 파이프라인을 즉시 중단하고 대기 슬롯(`prevFrame`, `nextFrame`)을 일괄 해제하며 재개 시 복원합니다.
 - **짝수 베이스라인 조판 & 한 줄 스냅 (`ViewportSnap`, `PaginatorLayout`)**:
   - `paginated` 모드: 1단/2단(`auto`, `single`, `double`) CSS Multi-column 조판(2단 물리 최소폭 `240 + gap` 미달 시 1단 자동 일치), 2단 마지막 페이지 홀수 컬럼 여백 보정 및 미세 가로 오버플로우 허용·DOM 최대 스크롤 한계(`domMaxScroll`) 기반 `atEnd` 데드락 방지
@@ -39,11 +39,22 @@
     ├── API.md                    # 상세 API 및 플러그인 레퍼런스
     ├── README.md                 # 사용설명서
     ├── core/
-    │   ├── EwbEngine.js          # 엔진 오케스트레이터 & 공개 API
+    │   ├── EwbEngine.js          # 엔진 오케스트레이터 & 공개 API (ESM Facade)
     │   ├── SlotController.js     # single / triple 슬롯 및 0ms 챕터 전환
-    │   ├── ChapterFrame.js       # 단일 챕터 iframe 수명주기 & 조판
+    │   ├── ChapterFrame.js       # 단일 챕터 iframe 수명주기 & 조판 (ESM Facade)
     │   ├── HookBus.js            # 12대 라이프사이클 훅 중계소
-    │   └── EngineContext.js      # Mod용 공식 API 집합소 & registerApi 레지스트리
+    │   ├── EngineContext.js      # Mod용 공식 API 집합소 & registerApi 레지스트리
+    │   ├── engine/
+    │   │   ├── engineThemeUtils.js             # 테마 정규화, 테마 CSS 및 레이아웃 옵션 정규화
+    │   │   ├── engineBookNavigationHelper.js   # href 해석, TOC 스파인 역추적 및 본문 검색
+    │   │   ├── engineCoreHooks.js              # 기본 코어 5대 HookBus 핸들러 등록기
+    │   │   ├── engineDiagnosticsHelper.js      # 엔진 온디맨드 진단 스냅샷 조합기
+    │   │   └── engineNavigationController.js   # 이동, 스크롤, 현재 위치/CFI 및 relocate 컨트롤러
+    │   └── frame/
+    │       ├── frameDomUtils.js                # 대기 타이밍, XHTML 판별, 스타일/iframe 속성 유틸
+    │       ├── frameClipAndMetrics.js          # scrolled 하단 마스킹 및 텍스트 잘림·문단 계측
+    │       ├── frameEventBinder.js             # 내부 앵커 클릭 및 네이티브 스크롤 정착 컨트롤러
+    │       └── frameResourceLoader.js          # iframe URL 로드 및 웹폰트/지연 이미지 대기 로더
     ├── layout/
     │   ├── PaginatorLayout.js    # 다단(paginated) & 세로(scrolled) 조판 엔진
     │   ├── ViewportSnap.js       # 짝수 줄높이 연산 및 가시 라인 스냅
@@ -353,8 +364,6 @@ Foliate.js 프로젝트와 기여자들에게 감사드립니다.
 
 Foliate.js는 MIT License로 배포되는 별도의 오픈소스 프로젝트입니다.
 
-
----
 
 ---
 
