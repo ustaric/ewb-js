@@ -6,6 +6,24 @@
 
 ---
 
+
+## 라이브 데모 (GitHub Pages 테스트 페이지)
+
+별도 빌드나 서버 없이 브라우저 메모리에서 `ewb-js` 코어 기능을 바로 체험할 수 있는 테스트 페이지를 제공합니다.
+
+- **데모 바로가기**: `https://ustaric.github.io/ewb-js/`
+- **주요 확인 기능**:
+  - **내장 안내 문서**: 외부 파일 없이도 다단 조판, 표, 인라인 SVG 미디어 감지(`hasChapterMedia()`), `scrolled` 스냅 맵(`getScrolledSnapMap()`), 본문 검색(`search()`), EPUB CFI 이동을 즉시 테스트할 수 있습니다.
+  - **로컬 EPUB / TXT 업로드**: `.epub` 파일과 `.txt` 파일(`UTF-8` / `EUC-KR` 자동 판별 및 챕터 자동 분할)을 드래그 앤 드롭으로 열람할 수 있으며, 모든 파싱은 브라우저 내부에서만 처리됩니다.
+  - **실시간 조판 · 테마 · 진단 확인**: `paginated` / `scrolled` 전환, `triple` / `single` 슬롯, `setTheme()` + `onThemeChange` 전체 UI 테마 동기화, `suspend()` / `resume()` 및 온디맨드 진단 스냅샷(`getDiagnosticsSnapshot()`)을 실시간으로 확인할 수 있습니다.
+
+로컬에서 테스트 페이지를 직접 실행하려면 저장소 루트에서 정적 HTTP 서버를 띄운 뒤 `/docs/` 경로로 접속하세요.
+
+    npx serve .
+    # 또는
+    python -m http.server 8080
+    # 브라우저 접속: http://localhost:8080/docs/
+
 ## 주요 특징
 
 - **독립 iframe 격리 렌더링 (`ChapterFrame`)**: 각 챕터(Spine)를 독립 iframe으로 마운트해 챕터 간 CSS 오염을 막고 표준 EPUB CFI 무결성을 유지합니다. 프롤로그/루트 `<html>` 태그 기반 XHTML 판별(`detectXhtmlDocument`)과 `parsererror` 감지 시 `text/html` 1회 자가 폴백, `abort` 시 대기 중 로드의 즉시 해제, 백그라운드 탭 `requestAnimationFrame` 타임아웃 상한(120ms), 지연 이미지 `Spacer`/스냅 맵 재동기화(60ms 디바운스), 옵션 객체 `null` 안전 정규화 및 읽기 전용 조판 스냅샷 조회(`getLayoutSnapshot()`)를 내장합니다.
