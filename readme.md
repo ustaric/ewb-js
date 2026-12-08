@@ -11,7 +11,7 @@
 
 별도 빌드나 서버 없이 브라우저 메모리에서 `ewb-js` 코어 기능을 바로 체험할 수 있는 테스트 페이지를 제공합니다.
 
-- **데모 바로가기**: `https://ustaric.github.io/ewb-js/`
+- **데모 바로가기**: (https://ustaric.github.io/ewb-js/)
 - **주요 확인 기능**:
   - **내장 안내 문서**: 외부 파일 없이도 다단 조판, 표, 인라인 SVG 미디어 감지(`hasChapterMedia()`), `scrolled` 스냅 맵(`getScrolledSnapMap()`), 본문 검색(`search()`), EPUB CFI 이동을 즉시 테스트할 수 있습니다.
   - **로컬 EPUB / TXT 업로드**: `.epub` 파일과 `.txt` 파일(`UTF-8` / `EUC-KR` 자동 판별 및 챕터 자동 분할)을 드래그 앤 드롭으로 열람할 수 있으며, 모든 파싱은 브라우저 내부에서만 처리됩니다.
