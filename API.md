@@ -75,6 +75,22 @@
 | **하위 유틸 (직접 Import)** | `compareCfiStart`, `isSameCfiStart` / `detectDocumentMedia`, `buildScrolledSnapMap`, `resolveNonCrossingCutY` / `normalizeZipPath`, `resolveRelativeZipPath`, `guessMimeType` / `isLoggerDebugEnabled`, `createBufferedLayoutLogger`, `captureLayoutSnapshot`, `emitPureLayoutReport` | `./ewb-js/layout/CfiCodec.js`, `./ewb-js/layout/ViewportSnap.js`, `./ewb-js/parser/ZipReader.js`, `./ewb-js/utils/LayoutTraceReporter.js` — 무상태 CFI 비교, 미디어 감지·스냅 맵·교차 절단선 보정, ZIP 경로/MIME 유틸, 순수 조판 스냅샷/리포터 |
 | **호환 브릿지** | `FoliateCompatView`, `registerCompatElement` | `./ewb-js/bridge/FoliateCompatView.js` — `<ewb-compat-view>` 커스텀 엘리먼트 |
 
+### 1.3 내부 ESM 컴포넌트 파사드 구성 (`core/engine/*` · `core/frame/*`)
+
+외부 모드는 `EwbEngine`과 `ChapterFrame` 공개 API만 사용하며, 내부 구현은 아래와 같이 단방향 ESM 컴포넌트로 분리되어 있습니다. (하위 컴포넌트가 상위 파사드를 역참조하지 않습니다.)
+
+| 파사드 | 내부 ESM 컴포넌트 | 역할 및 주요 Export |
+| :--- | :--- | :--- |
+| **`EwbEngine`** | `core/engine/engineThemeUtils.js` | 테마 정규화, 테마 CSS 생성 및 레이아웃 옵션 정규화 (`normalizeThemeObject`, `buildThemeCss`, `normalizeLayoutOptions`) |
+| **`EwbEngine`** | `core/engine/engineBookNavigationHelper.js` | 상대 `href` 해석, TOC 스파인 역추적 및 비-Blob 본문 검색 (`resolveRelativeHref`, `resolveHrefTarget`, `findTocItemForSpine`, `searchBookSections`) |
+| **`EwbEngine`** | `core/engine/engineCoreHooks.js` | 코어 기본 5대 `HookBus` 핸들러(`priority: 999`) 등록 (`registerDefaultCoreHooks`) |
+| **`EwbEngine`** | `core/engine/engineDiagnosticsHelper.js` | 엔진 온디맨드 진단 스냅샷 조합 (`buildEngineDiagnosticsSnapshot`) |
+| **`EwbEngine`** | `core/engine/engineNavigationController.js` | 이동·스크롤·현재 위치/CFI 산출 및 `relocate` 발행 (`createEngineNavigationController`) |
+| **`ChapterFrame`** | `core/frame/frameDomUtils.js` | 대기 타이밍, XHTML 판별, 스냅샷 복사 및 스타일/iframe 속성 유틸 (`waitTimeout`, `waitTwoFrames`, `detectXhtmlDocument`, `cloneLayoutSnapshot`, `applyFrameStyleElement`, `applyIframeBoxStyles`, `syncVisibilityStyles`, `syncScrollingAttribute`, `USER_STYLE_ID`, `THEME_STYLE_ID`) |
+| **`ChapterFrame`** | `core/frame/frameClipAndMetrics.js` | `scrolled` 하단 클리핑 마스킹 및 텍스트 잘림·문단 계측 (`hasVisibleMediaAbove`, `computeAndApplyViewportClipMask`, `computeClippingMetrics`) |
+| **`ChapterFrame`** | `core/frame/frameEventBinder.js` | 내부 앵커 클릭 중계 및 네이티브 스크롤 정착 감시 (`bindFrameLinkClickListener`, `createNativeScrollController`) |
+| **`ChapterFrame`** | `core/frame/frameResourceLoader.js` | iframe URL 로드(Abort 즉시 해제) 및 웹폰트·지연 이미지 대기/재동기화 (`createFrameResourceLoader`) |
+
 ---
 
 ## 2. API로 구현할 수 있는 기능별 조합 가이드 (Mod Cookbook)
@@ -261,22 +277,22 @@
 | `diagnostics` | `boolean` | `false` | 온디맨드 진단 계측 활성 여부 (`true` 시 `open`/`relayout` 구간 소요시간 계측, 슬롯 경합 카운터 집계 및 `'diagnostics'` 이벤트 발행) |
 | `fontSize` | `number` | `16` | 본문 기본 글자 크기 (`px`) |
 | `lineHeight` | `number` | `1.4` | 본문 기본 줄간격 배수 |
-| `margins` | `{ top, bottom, left, right }` | `{ 40, 40, 48, 48 }` | 4방향 외부 여백 (`px`, `marginTop` 등 플랫 키도 지원) |
+| `margins` | `{ top, bottom, left, right }` | `{ top: 40, bottom: 40, left: 48, right: 48 }` | 4방향 외부 여백 (`px`, `marginTop`/`marginBottom`/`marginLeft`/`marginRight` 플랫 키도 지원) |
 | `columnGap` | `number` | `40` | 다단 간격 (`px`) |
 | `backgroundColor` | `string` | `'transparent'` | 기본 외곽/프레임 배경색 |
 | `theme` | `ThemeObject \| null` | `null` | `{ backgroundColor, textColor, linkColor, selectionColor }` (`bg`, `color`/`fg`, `link`, `selection` 별칭 지원) |
 | `userCss` | `string` | `''` | 사용자 폰트·문단 등 커스텀 CSS |
 | `logger` | `EngineLogger \| Object \| null` | `null` | `createLogger(...)` 인스턴스 또는 옵션 (`{ adapter, defaultChannel, level, enabled, channelMode, historyLimit }`) |
-| `parser` | `Object \| null` | `EpubParser` | 커스텀 파서 주입 (`resolverOptions`·`resolverFactory` 설정 포함 가능) |
+| `parser` | `Object \| null` | `EpubParser` | 커스텀 파서 주입 (`resolverOptions`·`resolverFactory`·`customUnzip` 설정 포함 가능) |
 | `cfiCodec` | `Object \| null` | `CfiCodec` | 커스텀 CFI 코덱 주입 |
 | `mods` | `Array<Function \| Object>` | `[]` | `createEpubEngine()` 전용: 생성 직후 `engine.use()`로 일괄 장착할 Mod 배열 |
 
 ### 3.2 `EwbEngine` 공개 메서드
 
 #### 라이프사이클 & 플러그인
-* `engine.use(mod)` → `EwbEngine`: 함수형 `(ctx) => teardown?` 또는 객체형 `{ name, setup(ctx), teardown? }` 플러그인 장착 (비동기 `setup` 및 중복 설치 방지 지원)
+* `engine.use(mod)` → `EwbEngine`: 함수형 `(ctx) => teardown?` 또는 객체형 `{ name, setup(ctx), teardown? }` 플러그인 장착 (비동기 `setup` 및 중복 설치 방지 지원. 비동기 `setup` 완료 전 엔진이 파괴되거나 `unuse`된 경우 반환된 `teardown`을 즉시 자동 실행해 누수 차단)
 * `engine.unuse(modOrName)` → `boolean`: 장착된 플러그인 해제 및 `teardown` 실행
-* `engine.open(source, options)` → `Promise<Book | null>`: EPUB `File`/`Blob`/`ArrayBuffer`/`Uint8Array` 또는 파싱된 `Book` 열기 (`options`: `{ initialLocation = 0, autoMount = true }`). 동시 `open()` 경합이나 `destroy()`로 무효화된 호출은 자체 파싱본을 즉시 `dispose()`한 뒤 `null`을 반환합니다. 파싱/초기 마운트 중 예외 발생 시에는 자체 소유 `Book` 자원을 정리하고 엔진 상태를 `EngineState.IDLE`로 복구한 뒤 예외를 전파합니다.
+* `engine.open(source, options)` → `Promise<Book | null>`: EPUB `File`/`Blob`/`ArrayBuffer`/`Uint8Array` 또는 파싱된 `Book` 열기 (`options`: `{ initialLocation = 0, autoMount = true }`). 동시 `open()` 경합이나 `destroy()`로 무효화된 호출은 자체 파싱본을 즉시 `dispose()`한 뒤 `null`을 반환합니다(`suspend()` 중 `onAfterParse` 직후에는 마운트 없이 `this.book` 반환, `goTo` 중 절전 전환 시 `null` 반환). 파싱/초기 마운트 중 예외 발생 시에는 자체 소유 `Book` 자원을 정리하고 엔진 상태를 `EngineState.IDLE`로 복구한 뒤 예외를 전파합니다.
 * `engine.suspend(options)` → `void`: 엔진을 `EngineState.SUSPENDED` 상태로 전환하고 진행 중이던 인접 프리로드(`SlotController.pausePreload()`)를 즉시 중단하며 대기 슬롯(`prevFrame`, `nextFrame`)을 완료 여부와 무관하게 전부 해제 (`options`: `{ caller = 'EwbEngine:suspend' }`). 활성 프레임(`currentFrame`)과 파싱된 `Book` 자원은 보존됩니다.
 * `engine.resume(options)` → `void`: `EngineState.SUSPENDED` 상태의 엔진을 `EngineState.ACTIVE`로 복귀시키고, 절전 중 컨테이너 크기가 변경된 경우 `relayout({ source: 'resume' })`로 보정한 뒤 인접 프리로드(`SlotController.resumePreload()`)를 재개 (`options`: `{ caller = 'EwbEngine:resume' }`)
 * `engine.on(eventName, listener)` → `() => void`: 표준 이벤트 구독 (구독 해제 함수 반환, `'diagnostics'` 포함)
@@ -286,9 +302,9 @@
 #### 이동 & 스크롤 (공통 `source` 출처 계약 지원)
 모든 이동·스크롤 메서드는 선택적으로 `source` 문자열(예: `'keyboard'`, `'mouseWheel'`, `'mouseClick'`, `'touchTap'`, `'touchScroll'`, `'nativeTouch'`, `'touchSwipe'`, `'gamepad'`, `'autoScroll'`, `'tts'`)을 받아 엔진 내부 추적 로그(`EwbEngine:${trigger}(${source})`), `onRelocate` 훅, `relocate` 이벤트 payload에 그대로 전달합니다.
 
-* `engine.goTo(target, options)` → `Promise<Location | null>`: `spineIndex`(숫자), `epubcfi(...)`, `href#id`, `{ spineIndex | index, anchor }`로 이동 (`options`: `{ behavior = 'instant', source = 'api' }`, 경로 포함 `href`는 `book.resolveHref()` 우선 해석, `[name="..."]` 앵커 탐색은 `CSS.escape()` 안전 처리)
-* `engine.nextPage(options)` / `engine.prevPage(options)` → `Promise<Location | null>`: 페이지 이동 (경계 시 `next`는 다음 챕터 `'start'`, `prev`는 이전 챕터 `'end'`로 자동 전환. 도서의 시작/끝 절대 경계 또는 `onBoundaryReached` 훅의 `{ handled: true }` 인터셉트로 이동할 수 없으면 `relocate`·`chapterChange`를 발행하지 않고 `null` 반환. `options`: `{ distance, lineSnap, behavior, source = 'api' }`)
-* `engine.nextChapter(options)` / `engine.prevChapter(options)` → `Promise<Location | null>`: 챕터 단위 이동 (도서 시작/끝 경계 또는 `onBoundaryReached` `{ handled: true }` 시 `null` 반환. `options`: `{ position = 'start' | 'end', source = 'api' }`, 두 메서드 모두 기본값 `'start'`)
+* `engine.goTo(target, options)` → `Promise<Location | null>`: `spineIndex`(숫자), `epubcfi(...)`, `href#id`, `{ spineIndex | index, anchor }`로 이동 (`options`: `{ behavior = 'instant', source = 'api' }`, 경로 포함 `href`는 `book.resolveHref()` 우선 해석, `[name="..."]` 앵커 탐색은 `CSS.escape()` 안전 처리, `SUSPENDED` 상태에서 호출 시 `READY`를 거쳐 `ACTIVE`로 복귀 후 이동)
+* `engine.nextPage(options)` / `engine.prevPage(options)` → `Promise<Location | null>`: 페이지 이동 (경계 시 `next`는 다음 챕터 `'start'`, `prev`는 이전 챕터 `'end'`로 자동 전환. 도서의 시작/끝 절대 경계, 절전(`SUSPENDED`) 상태 또는 `onBoundaryReached` 훅의 `{ handled: true }` 인터셉트로 이동할 수 없으면 `relocate`·`chapterChange`를 발행하지 않고 `null` 반환. `options`: `{ distance, lineSnap, behavior, source = 'api' }`)
+* `engine.nextChapter(options)` / `engine.prevChapter(options)` → `Promise<Location | null>`: 챕터 단위 이동 (도서 시작/끝 경계, 절전 상태 또는 `onBoundaryReached` `{ handled: true }` 시 `null` 반환. `options`: `{ position = 'start' | 'end', source = 'api' }`, 두 메서드 모두 기본값 `'start'`)
 * `engine.goToPage(pageIndex, behaviorOrOptions, extraOptions)` → `{ moved, currentPage, totalPages } | null`: 현재 챕터 내 0-based 페이지 이동 + `relocate` 발행 (`behaviorOrOptions`는 `'instant'|'smooth'` 문자열 또는 `{ behavior, source }`, `extraOptions`: `{ source = 'api' }`)
 * `engine.goToEnd(options)` → `{ moved, currentPage, totalPages } | null`: 현재 챕터 마지막 페이지 이동(`scrolled` 모드 상단 줄 스냅 포함) + `relocate` 발행 (`options`: `{ source = 'api' }`)
 * `engine.scrollToTarget(target, behaviorOrOptions = 'instant', extraOptions = {})` → `{ success, currentPage, totalPages } | null`: DOM `Range`/`Element` 위치로 이동 + `relocate` 발행 (`behaviorOrOptions`는 문자열 또는 `{ behavior, source }`, `extraOptions`: `{ source = 'api' }`)
@@ -304,7 +320,7 @@
 * `engine.getThemeCss()` → `string`: 현재 생성된 테마 CSS 문자열 반환 (`.tts-reading-highlight` 및 `.ewb-recovery-placeholder` 배경을 보호하며 블록 요소 배경 투명화 및 테이블/코드/루비 등 하위 태그 색상 상속 적용)
 * `engine.setUserCss(cssText = '')` → `void`: 사용자 CSS 갱신 (활성 상태면 `relayout({ source: 'setUserCss' })` 실행)
 * `engine.getUserCss()` → `string`
-* `engine.relayout(options = {})` → `void`: 현재 첫 줄 위치를 앵커로 보존하며 활성/대기 슬롯 재조판 및 `onRelayout` 훅·`relocate` 발행 (`options`: `{ source = 'relayout' }`, `diagnostics: true` 시 `durationMs` 측정 반영)
+* `engine.relayout(options = {})` → `void`: 현재 첫 줄 위치를 앵커로 보존하며 활성/대기 슬롯 재조판 및 `onRelayout` 훅·`relocate` 발행 (`options`: `{ source = 'relayout' }`, `diagnostics: true` 시 `durationMs` 측정 반영, `DESTROYED` 또는 `SUSPENDED` 상태에서는 실행 생략)
 
 #### 조회 · 검색 · CFI · 계측 & 온디맨드 진단
 * `engine.getContainer()` → `HTMLElement`
@@ -319,7 +335,7 @@
 * `engine.hasChapterMedia(spineIndex)` → `boolean | null`: 지정 챕터(생략 시 현재 활성 챕터)에 유효 이미지/미디어가 포함되어 있는지 반환 (마운트/프리로드 완료된 슬롯 DOM 감지 결과 및 세션 캐시 조회, 미확인 원거리 챕터는 `null`)
 * `engine.getScrolledSnapMap(spineIndex)` → `Array<{ pageIndex: number, top: number, clipHeight: number }> | null`: 지정 챕터(생략 시 현재 활성 챕터)의 사전 계산된 `scrolled` 페이지 스냅 맵 복사본 반환 (`mediaSnapMap` 비활성, `paginated`, 순수 텍스트 챕터 또는 미마운트 시 `null`)
 * `engine.isDiagnosticsEnabled()` → `boolean`: 현재 온디맨드 진단 계측 활성화 여부 반환
-* `engine.setDiagnosticsEnabled(enabled = false)` → `void`: 온디맨드 진단 계측 모드 전환 (하위 슬롯 및 프레임에 동시 전파, 런타임 갱신 지원)
+* `engine.setDiagnosticsEnabled(enabled = false)` → `void`: 온디맨드 진단 계측 모드 전환 (하위 슬롯 및 외부 프레임에 동시 전파, 런타임 갱신 지원 및 전환 시 엔진 구간 타이밍 초기화)
 * `engine.getDiagnosticsSnapshot()` → `Object`: 엔진 내부 프레임·타이머·Blob URL·옵저버·슬롯 토큰·구간 타이밍 스냅샷을 읽기 전용으로 반환
 * `engine.getCurrentFrame()` → `ChapterFrame | null`
 * `engine.getFrames()` → `{ prev: ChapterFrame | null, current: ChapterFrame | null, next: ChapterFrame | null }`
@@ -344,7 +360,7 @@
 | **미디어·스냅 맵 조회** | `ctx.hasChapterMedia(spineIndex)` / `ctx.getScrolledSnapMap(spineIndex)` | 지정(또는 현재) 챕터의 DOM 미디어 포함 여부(`boolean \| null`) 및 사전 `scrolled` 스냅 맵 복사본 반환 |
 | **가시 라인 계측** | `ctx.getVisibleLines(opts)` / `ctx.getFirstVisibleLine(opts)` / `ctx.getLastVisibleLine(opts)` | 현재 활성 프레임의 텍스트 라인 수집 및 첫/끝 줄 반환 |
 | **스냅샷 조회** | `ctx.getLayoutSnapshot(frame, { forceCapture = false })` | 지정 프레임(기본: 현재 프레임)의 `{ initial, last }` 조판 스냅샷 복사본 반환 |
-| **순수 Baseline 측정** | `await ctx.measurePureBaseline(spineIndex, pureLayoutOptions)` | 훅/사용자CSS/테마 없이 순수 엔진 기준 프레임을 1회 백그라운드 실측 후 즉시 파기해 결과 반환 |
+| **순수 Baseline 측정** | `await ctx.measurePureBaseline(spineIndex, pureLayoutOptions)` | 훅/사용자CSS/테마 없이 순수 엔진 기준 프레임을 1회 백그라운드 실측(`isBaseline: true`, `diagnostics: false`, `margins` 정규화 포함) 후 즉시 파기해 결과 반환 |
 | **독립 프레임 팩토리** | `ctx.createChapterFrame(spineIndex)` | 엔진이 수명주기를 추적하는 독립 `ChapterFrame` 생성 (`engine.destroy()` 시 자동 정리) |
 | **로거 발급** | `ctx.createLogger(scopeName)` | 스코프 태그가 고정된 하위 로거 반환 |
 
@@ -441,16 +457,16 @@
 | 훅 이름 | 실행 모델 | 전달 Payload / 시그니처 | 제어 / 비고 |
 | :--- | :--- | :--- | :--- |
 | `onAfterParse` | 비동기 브로드캐스트 | `{ book, engine }` | 파싱 직후 1회 (`stopOnHandled: false`) |
-| `onTransformHtml` | 비동기 순차 파이프 | `(html, { spineIndex, href, frame }) => string` | 문자열 반환 시 다음 훅으로 전달 |
+| `onTransformHtml` | 비동기 순차 파이프 | `(html, { spineIndex, href, frame?, id? }) => string` | 문자열 반환 시 다음 훅으로 전달 (`ChapterFrame` 마운트 시 `frame`, `EpubParser` 직접 연동 시 `id` 전달) |
 | `onFrameMount` | 비동기 브로드캐스트 | `{ spineIndex, href, doc, frame }` | DOM 획득·스타일 주입 직후, 1차 조판 전 (코어 테마 주입기 `priority: 999`) |
-| `onFrameReady` | 비동기 브로드캐스트 | `{ spineIndex, href, doc, frame, pagination, timings? }` | 폰트·이미지·Spacer 완료 후 (`diagnostics: true` 시 4구간 타이밍 전달) |
+| `onFrameReady` | 비동기 브로드캐스트 | `{ spineIndex, href, doc, frame, pagination, timings? }` | 폰트·이미지·Spacer 완료 후 (`diagnostics: true` 시 4구간 타이밍 전달, 코어 미디어 캐시 추적기 `priority: 999`) |
 | `onBoundaryReached` | 비동기 인터셉트 | `{ direction, currentIndex, targetIndex, currentFrame }` | `{ handled: true }` 반환 시 기본 챕터 전환 중단 (`moveChapter` `null` 반환으로 거짓 `chapterChange`/`load` 방지) |
 | `onLinkClick` | 동기 인터셉트 | `{ spineIndex, chapterHref, href, anchor, isExternal, event, doc, frame }` | `<a href>`·`<area href>` 대상 및 `//`, `sms:`, `ftp:` 외부 링크 판별 포함, 코어 기본 핸들러는 `priority: 999` (`< 999`로 가로채기 가능) |
 | `onNativeScrollEnd` | 동기 브로드캐스트 | `{ spineIndex, frame }` | `scrolled` 모드 네이티브 스크롤 정착(140ms) 후 1회 발행 (코어 기본 핸들러 `priority: 999`가 `trigger: 'nativeScroll'`, `source: 'nativeTouch'`로 `relocate` 발행) |
 | `onRelocate` | 동기 브로드캐스트 | `{ ...Location, trigger, source }` | 이동·스크롤 정착·재조판마다 실행 |
 | `onRelayout` | 동기 브로드캐스트 | `{ spineIndex, metrics, layoutOptions, durationMs? }` | `relayout()` 직후 실행 (`diagnostics: true` 시 소요시간 포함) |
 | `onThemeChange` | 동기 브로드캐스트 | `{ theme, themeCss }` | `setTheme()` 호출 시 실행 |
-| `onFrameDestroy` | 동기 브로드캐스트 | `{ spineIndex, href, doc, frame }` | `ChapterFrame.destroy()` 직전 실행 |
+| `onFrameDestroy` | 동기 브로드캐스트 | `{ spineIndex, href, doc, frame }` | `ChapterFrame.destroy()` 직전 실행 (코어 외부 프레임 GC 핸들러 `priority: 999`) |
 | `onDestroy` | 동기 브로드캐스트 | `{ engine }` | `engine.destroy()` 시 실행 |
 
 ### 3.6 독립 부품(`Standalone`) · 로거 · 호환 브릿지 상세 레퍼런스
@@ -470,10 +486,10 @@
 #### `ZipReader` · `ResourceResolver` · `EpubParser` (`./ewb-js/parser/*`)
 * `ZipReader`:
   * 유틸 함수: `normalizeZipPath(rawPath)`, `resolveRelativeZipPath(baseFilePath, relativePath)`, `guessMimeType(filePath)`
-  * `new ZipReader({ logger, customUnzip })`: `load(source)`, `resolveEntryKey(path)`, `has(path)`, `listFiles()`, `readBytes(path)`, `readText(path)`, `readBlob(path, mimeType)`, `dispose()`
+  * `new ZipReader({ logger, customUnzip })`: `load(source)`, `resolveEntryKey(path)`(정확 일치 → URL 디코딩 → 대소문자 무시 3단계 폴백), `has(path)`, `listFiles()`, `readBytes(path)`, `readText(path)`(UTF-8 및 UTF-16 LE/BE BOM 자동 디코딩), `readBlob(path, mimeType)`, `dispose()`
 * `ResourceResolver`:
   * `new ResourceResolver({ zipReader, logger, blockExternalUrls, handleMissingResources, onUnresolvedResource })`: `getBlobUrl(baseFilePath, rawRef, explicitMimeType)`, `resolveStylesheetUrl(baseFilePath, rawCssHref, visitedCssSet)`, `rewriteCssText(cssText, cssFilePath, visitedCssSet)`, `resolveDocumentResources(doc, chapterZipPath)` → `{ rewrittenCount, blockedExternalCount, missingResourceCount }` (`<style>`·`[style]` 내 차단·누락 건수도 통계에 합산), `getStats()` → `{ blobCount, cssBlobCount, totalBlobCount, isDisposed }`, `dispose()`
-  * `blockExternalUrls: true` 지정 시 `http(s)://`, `//` 및 위험 스킴(`javascript:`, `vbscript:`, `data:text/html`) 리소스 참조를 1-Pass로 차단·기록합니다. (`<a href="http...">` 외부 하이퍼링크는 `onLinkClick` 계약을 위해 유지)
+  * 위험 스킴(`javascript:`, `vbscript:`, 위험 `data:text/html`·`application/xhtml+xml`·`javascript` 및 `embed`/`object`의 `data:image/svg+xml`)은 `blockExternalUrls` 설정과 무관하게 상시 차단되며(`a[href]`의 위험 스킴은 `#`으로 치환 후 `data-ewb-blocked-href`에 기록), `blockExternalUrls: true` 지정 시 `http(s)://`, `//` 외부 리소스 참조도 1-Pass로 차단·기록합니다. (`<a href="http...">` 외부 하이퍼링크는 `onLinkClick` 계약을 위해 유지, `srcset` 내 `data:` URI 쉼표 보존 및 SVG `image`/`use`/`feImage`의 `href`/`xlink:href` 동시 처리 지원)
   * `handleMissingResources: true` 지정 시 ZIP 내 누락 리소스를 `data-ewb-missing-resource="true"`로 표시하고 깨진 속성/CSS 참조를 안전하게 정리합니다.
 * `EpubParser`:
   * `new EpubParser({ logger, hookBus, customUnzip, resolverFactory, resolverOptions })`: `parse(source)` → `Promise<Book>` (DRM 검사, 폰트 난독화 및 빈 `encryption.xml` 허용, 깨진 `encryption.xml`은 `MALFORMED_ENCRYPTION_XML` 코드 분리, `container.xml` 폴백 탐색, EPUB3 `epub:type` 네임스페이스·중첩 `<ol>` 및 EPUB2 NCX 부모 `<navLabel>` 우선 목차 해석, `loadResolvedHtml()` HTML5 폴백 시 `html[xmlns]` 정리, `hookBus` 주입 시 `runTransform('onTransformHtml', ...)` 연동)
@@ -481,17 +497,17 @@
 #### `ChapterFrame` · `SlotController` · `PaginatorLayout` · `ViewportSnap`
 * `ChapterFrame`:
   * `mount({ htmlSource, layoutOptions, userCss, active, initialPosition })`, `ready()`, `activate()`, `deactivate()`, `relayout(layoutOptions, anchorTarget)`, `setPendingLayoutOptions(layoutOptions)`(마운트/렌더링 중 대기 프레임 옵션 동기화), `setDiagnosticsEnabled(enabled)`, `getDiagnosticsSnapshot()`, `setUserStyle(cssText)`, `setThemeStyle(cssText)`, `setBackgroundColor(bgColor)`, `syncViewportClipMask({ enabled })`, `getClippingMetrics()`, `hasMedia()`, `getScrolledSnapMap()`, `getLayoutSnapshot({ forceCapture })`, `getMetrics()`, `getVisibleLines(options)`, `getFirstVisibleLine(options)`, `getLastVisibleLine(options)`, `nextPage(options)`, `prevPage(options)`, `goToPage(pageIndex, behavior)`, `goToEnd()`, `scrollByPixels(deltaPx, behavior)`, `scrollToTarget(target, behavior)`, `destroy()`
-  * 프롤로그/루트 `<html>` 태그 기반 XHTML 판별 및 `application/xhtml+xml` `<parsererror>` 발생 시 `text/html` 1회 자가 폴백을 수행하며, `_loadIframeUrl()`은 `abort` 시 대기 Promise를 즉시 해제하고 `waitTwoFrames()`는 120ms 타임아웃 상한을 가집니다.
-  * `_waitForFontsAndImages()`는 최대 32개 이미지를 초기 대기하며 타임아웃 이후 늦게 로드된 이미지는 60ms 디바운스로 `scrolled` 모드 `paginator.refreshScrolledSnapMap()`(및 `ensureEndSpacer()`) 및 `syncViewportClipMask()`를 재동기화합니다.
-  * `syncViewportClipMask()`는 스냅 맵 경계 일치 시 O(1)로 `clipHeight`를 적용하고, 폴백/이미지 없는 챕터 경로에서도 표 셀 등 반 줄 어긋난 교차 줄을 최하단 5줄 이내에서 함께 마스킹(`resolveNonCrossingCutY` + 위쪽 줄 `prevBottom` 보호)하며, 이미지 상단 화면에서 `fullyVisible` 줄이 0개이더라도 하단 걸침 줄을 가립니다. `getClippingMetrics()`는 `effectiveBottom = pageHeight - maskedBottomPx`를 기준으로 `visibleBottomCutPx`를 산출합니다.
-  * iframe 박스 스타일은 `_applyIframeBoxStyles()`에서 `transition: 'none'`으로 적용되며, `activate()`/`deactivate()`는 `zIndex`·`opacity`·`visibility`·`pointerEvents`·`aria-hidden`으로 전환합니다(`display: none` 미사용).
-  * `scrolled` 모드에서는 `_bindNativeScrollListener()`가 네이티브 스크롤 중 하단 `clipPath` 마스킹을 O(1) 비용으로 해제하고 140ms 정착 후 `onNativeScrollEnd` 훅을 1회 발행합니다(프로그래매틱 스크롤 직후 120ms~450ms 동안은 중복 억제로 유령 `relocate` 방지).
+  * 프롤로그/루트 `<html>` 태그 기반 XHTML 판별(`frameDomUtils.detectXhtmlDocument`) 및 `application/xhtml+xml` `<parsererror>` 발생 시 `text/html` 1회 자가 폴백을 수행하며, `frameResourceLoader.loadIframeUrl()`은 `abort` 시 대기 Promise를 즉시 해제하고 `frameDomUtils.waitTwoFrames()`는 120ms 타임아웃 상한을 가집니다.
+  * `frameResourceLoader.waitForFontsAndImages()`는 최대 32개 이미지를 초기 대기하며 타임아웃 이후 늦게 로드된 이미지는 60ms 디바운스로 `scrolled` 모드 `paginator.refreshScrolledSnapMap()`(및 `ensureEndSpacer()`) 및 `syncViewportClipMask()`를 재동기화합니다.
+  * `syncViewportClipMask()`(`frameClipAndMetrics.computeAndApplyViewportClipMask`)는 스냅 맵 경계 일치 시 O(1)로 `clipHeight`를 적용하고, 폴백/이미지 없는 챕터 경로에서도 표 셀 등 반 줄 어긋난 교차 줄을 최하단 5줄 이내에서 함께 마스킹(`resolveNonCrossingCutY` + 위쪽 줄 `prevBottom` 보호)하며, 이미지 상단 화면에서 `fullyVisible` 줄이 0개이더라도 하단 걸침 줄을 가립니다. `getClippingMetrics()`(`frameClipAndMetrics.computeClippingMetrics`)는 `effectiveBottom = pageHeight - maskedBottomPx`를 기준으로 `visibleBottomCutPx`를 산출합니다.
+  * iframe 박스 스타일은 `frameDomUtils.applyIframeBoxStyles()`에서 `transition: 'none'`으로 적용되며, `activate()`/`deactivate()`는 `frameDomUtils.syncVisibilityStyles()`를 통해 `zIndex`·`opacity`·`visibility`·`pointerEvents`·`aria-hidden`으로 전환합니다(`display: none` 미사용).
+  * `scrolled` 모드에서는 `frameEventBinder.createNativeScrollController()`가 네이티브 스크롤 중 하단 `clipPath` 마스킹을 O(1) 비용으로 해제하고 140ms 정착 후 `onNativeScrollEnd` 훅을 1회 발행합니다(프로그래매틱 스크롤 직후 120ms~450ms 동안은 중복 억제로 유령 `relocate` 방지).
 * `SlotController`:
   * `setSlotMode('single' | 'triple')`, `setDiagnosticsEnabled(enabled)`, `resetDiagnosticsStats()`, `getDiagnosticsSnapshot()`, `pausePreload()`(절전 전환 시 프리로드 타이머·진행 파이프라인 중단 및 `_promotingFrame` 제외 `prevFrame`/`nextFrame` 대기 슬롯 일괄 해제), `resumePreload()`(재개 시 `READY` 상태 기준 인접 프리로드 재시작), `cancelAllPending()`(진행 중 마운트·프리로드 및 슬롯 일괄 무효화/회수), `getCurrentFrame()`, `forEachFrame(callback)`, `mountChapter(spineIndex, initialPosition)`, `moveChapter('next' | 'prev', { initialPosition })`, `scheduleAdjacentPreload()`, `relayoutAll(layoutOptions, userCss, currentAnchorTarget)`, `destroy()`
   * `_preloadToken` 분리, `_transitionToken` 락 세대 가드, `FrameState.FAILED` 프레임 재사용 차단, `_promotingFrame` 보호 및 `canPreload` 상태 조건 검사를 통해 `triple → single` 전환·연타·절전·경계 훅 인터셉트 경합을 방어하며, `relayoutAll()` 시 마운트 진행 중인 대기 슬롯에도 최신 `userCss`·`layoutOptions`를 전달합니다.
 * `PaginatorLayout`:
   * `applyLayout(layoutOptions)`, `refreshScrolledSnapMap()`, `hasMedia()`, `getScrolledSnapMap()`, `getMatchedSnapPage(scrollPos)`, `ensureEndSpacer()`, `getScrollElement()`, `getPaginationMetrics()`, `goToPage(pageIndex, behavior)`, `goToEnd()`, `nextPage(options)`, `prevPage(options)`, `scrollByPixels(deltaPx, behavior)`, `scrollToTarget(target, behavior)`, `destroy()`
-  * `paginated` 모드에서는 미세 가로 오버플로우 허용 오차 및 DOM `domMaxScroll`(`scrollWidth - clientWidth`)을 `maxScrollPos`·`atEnd` 판정에 반영해 가로 오버플로우 데드락을 차단하고, `scrolled` 모드 `_measureActualContentBottom()` 및 `_hasUnreadContentBelow()`에서 텍스트·`img/svg/video/canvas` 외에 비텍스트 자립 요소(`hr`, `audio[controls]`, `iframe`, `object`, `embed`)까지 실측하여 말미 요소 잘림 및 조기 챕터 인계를 방지합니다.
+  * `paginated` 모드에서는 미세 가로 오버플로우 허용 오차 및 DOM `domMaxScroll`(`scrollWidth - clientWidth`)을 `maxScrollPos`·`atEnd` 판정에 반영해 가로 오버플로우 데드락을 차단(2단 홀수 컬럼 보정 `colSpacer`가 페이지를 초과시키면 자동 회수)하고, `scrolled` 모드 `_measureActualContentBottom()` 및 `_hasUnreadContentBelow()`에서 텍스트·`img/svg/video/canvas` 외에 비텍스트 자립 요소(`hr`, `audio[controls]`, `iframe`, `object`, `embed`)까지 실측하여 말미 요소 잘림 및 조기 챕터 인계를 방지합니다. 또한 `scrolled` 모드 `overscroll-behavior: contain` 적용 및 `nextPage` 0px 정체 방지(`zero_move_guard`)를 내장합니다.
   * `scrolled` 모드 + `mediaSnapMap` 활성 + 유효 미디어 포함 챕터에서는 `refreshScrolledSnapMap()`으로 사전 스냅 맵(`_snapMap`)을 빌드하고 `ensureEndSpacer()`로 마지막 스냅 페이지(`lastSnapTop + pageHeight`)까지 스크롤 여유를 보장하며, 스냅 경계 일치 시 대칭 이동을 수행하고 자유 스크롤/`goTo(CFI)` 폴백 시에는 동적 스냅과 상단 걸침 줄 미세 보정을 수행합니다.
 * `ViewportSnap`:
   * `calculateExactLineHeight(fontSize, lineHeight)`, `calculateLayoutMetrics(params)`, `collectVisibleTextLines(doc, options)`, `getFirstVisibleLine(doc, options)`, `getLastVisibleLine(doc, options)`, `resolveNonCrossingCutY(lines, initialCutY, minAllowedCutY, getTop, getBottom)`, `detectDocumentMedia(doc)`, `buildScrolledSnapMap(doc, options)`, `calculateScrolledLineSnapDelta(doc, direction, pageHeight, exactLineHeightPx)`
@@ -500,15 +516,15 @@
 
 #### `EngineLogger` · `LayoutTraceReporter` (`./ewb-js/utils/*`)
 * `createLogger(options)` / `new EngineLogger({ namespace, defaultChannel, level, enabled, adapter, channelMode, historyLimit })`:
-  * `setEnabled(enabled)`, `setLevel(level)`, `setAdapter(adapter, channel)`, `getHistory()`, `clearHistory()`, `isDebugEnabled()`, `child(scope)`, `trace(scopeOrCtx, maybeCtx)`, `group(title)`, `groupCollapsed(title)`, `groupEnd()`
+  * `setEnabled(enabled)`, `setLevel(level)`, `setAdapter(adapter, channel)`, `getHistory()`, `clearHistory()`, `isDebugEnabled()`, `child(scope)`, `trace(scopeOrCtx, maybeCtx)` (`(scope, ctx)` 및 `(ctx)` 다형성 호출 모두 지원), `group(title)`, `groupCollapsed(title)`, `groupEnd()`
 * `LayoutTraceReporter` (`./ewb-js/utils/LayoutTraceReporter.js`):
   * `isLoggerDebugEnabled(logger)`, `createBufferedLayoutLogger(baseLogger, frame, shouldBufferFn)`, `captureLayoutSnapshot(frame, pass, logger)`, `emitPureLayoutReport({ logger, snapshot, prevSnapshot, bufferedLogs, trigger })`
 
 #### `FoliateCompatView` (`./ewb-js/bridge/FoliateCompatView.js`)
 * 커스텀 엘리먼트 `<ewb-compat-view>` 자동 등록 (`registerCompatElement(tagName = 'ewb-compat-view')`)
-* 감시 속성: `flow`, `max-column-count`, `max-inline-size`, `margin` (1/2/4값 px 여백 및 최대 줄폭 여백 보정 반영)
+* 감시 속성: `flow`, `max-column-count`, `max-inline-size`, `margin` (1/2/3/4값 CSS 단축 px 여백 및 최대 줄폭 여백 보정 반영)
 * 수명주기 정리: `disconnectedCallback()`에서 마이크로태스크 연결 재확인 후 실제 DOM 탈착 시 자동으로 `close()` 호출
-* 공개 메서드·프로퍼티: `configure(options)`, `open(source)`, `init({ lastLocation })`, `goTo(target)`, `next(distance)`, `prev(distance)`, `goRight()`, `goLeft()`, `setStyles(cssText)`, `getLocation()`, `search({ query })`, `close()`, `flow`, `book`, `renderer` (`index`, `page`, `pages`, `atStart`, `atEnd`, `size`, `start`, `viewSize`, `spread`, `columnCount`, `scrollTop`, `shadowRoot.getElementById('container')`, `getContents()`, `relayout()`, `render()`, `scrollBy()`, `scrollToAnchor()`, `next()`, `prev()`)
+* 공개 메서드·프로퍼티: `configure(options)`, `open(source)`, `init({ lastLocation })`, `goTo(target)`, `next(distance)`, `prev(distance)`, `goRight()`, `goLeft()`, `setStyles(cssText)`, `getLocation()`, `search({ query })`, `close()`, `flow`, `book`, `renderer` (`index`, `page`, `pages`, `atStart`, `atEnd`, `size`, `start`, `viewSize`, `spread`, `columnCount`, `scrollTop`, `shadowRoot.getElementById('container')`, `getContents()`, `getAttribute`, `setAttribute`, `hasAttribute`, `removeAttribute`, `relayout()`, `render()`, `scrollBy()`, `scrollToAnchor()`, `next()`, `prev()`)
 
 ---
 
@@ -547,7 +563,7 @@
 | **신규 API 추가** | 원시 HTML 조회 · 단일 `setLayoutOptions` · `silentRelocate` | `engine.loadChapterHtml(idx, { resolved: false })`, `engine.loadChapterRawHtml(idx)`로 검색 등 비-Blob HTML 조회 지원, `setLayoutOptions({ ..., userCss })` 1회 `relayout()` 통합 반영, `scrollByPixels(..., { silentRelocate: true })`로 연속 자동 스크롤 부하 절감 |
 | **신규 API 추가** | 엔진 절전(`SUSPENDED`) & 프리로드 중단·재개 계약 | `EngineState.SUSPENDED`, `EwbEngine.suspend()` / `resume()`, `SlotController.pausePreload()` / `resumePreload()` 및 `canPreload` 상태 결속 추가 (절전 전환 시 프리로드 중단 및 `prevFrame`/`nextFrame` 대기 슬롯 일괄 해제) |
 | **신규 API 추가** | `EpubParser` / `ResourceResolver` 호환·보안 확장 옵션 & 통계 | `EpubParser({ resolverFactory, resolverOptions })` 및 `_checkDrmProtection`의 `MALFORMED_ENCRYPTION_XML` 코드 분리, `ResourceResolver({ blockExternalUrls, handleMissingResources, onUnresolvedResource })` 및 `resolveDocumentResources` 반환 필드(`blockedExternalCount`, `missingResourceCount`, `<style>`·`[style]` 합산 포함) 추가 |
-| **신규 API 추가 / 보강** | 슬롯·프레임·조판·CFI·XHTML 안정화 | `ChapterFrame`의 XHTML `parsererror` 1회 `text/html` 자가 폴백·`_loadIframeUrl` `abort` 해제·`waitTwoFrames` 120ms 상한·지연 이미지 스냅 맵/Spacer 재동기화·이미지 상단 화면 하단 마스킹·최하단 5줄 이내 교차 줄 동시 마스킹·`getClippingMetrics` `effectiveBottom` 경계 검사 보강, `PaginatorLayout`의 `paginated` 가로 오버플로우 `domMaxScroll` 데드락 차단 및 `scrolled` 스냅 맵 대칭 이동·`ensureEndSpacer` 정합, `ViewportSnap` 2단 최소폭 일치·서로게이트 보호·상단 이미지 구간 `prev` 보정, `SlotController` `_transitionToken`·`onBoundaryReached` `null` 계약 정리, `CfiCodec` `[;s=b]`/`[pre,post]`·Element 경계 정규화, `EwbEngine` `open()` 실패 복구·`fraction` 끝점 `1`·`CSS.escape`·`getThemeCss()` 보강 |
+| **신규 API 추가 / 보강** | 슬롯·프레임·조판·CFI·XHTML 안정화 | `ChapterFrame`의 XHTML `parsererror` 1회 `text/html` 자가 폴백·`loadIframeUrl` `abort` 해제·`waitTwoFrames` 120ms 상한·지연 이미지 스냅 맵/Spacer 재동기화·이미지 상단 화면 하단 마스킹·최하단 5줄 이내 교차 줄 동시 마스킹·`getClippingMetrics` `effectiveBottom` 경계 검사 보강, `PaginatorLayout`의 `paginated` 가로 오버플로우 `domMaxScroll` 데드락 차단 및 `scrolled` 스냅 맵 대칭 이동·`ensureEndSpacer` 정합, `ViewportSnap` 2단 최소폭 일치·서로게이트 보호·상단 이미지 구간 `prev` 보정, `SlotController` `_transitionToken`·`onBoundaryReached` `null` 계약 정리, `CfiCodec` `[;s=b]`/`[pre,post]`·Element 경계 정규화, `EwbEngine` `open()` 실패 복구·`fraction` 끝점 `1`·`CSS.escape`·`getThemeCss()` 보강 |
 | **동작/권장 전환** | `setUserCss()` 내 색상 지정 ➔ `setTheme()` 분리 | 기존에는 `userCss`에 배경/글자색을 함께 넣었으나, `setTheme()`로 색상을 분리하면 폰트·문단 설정을 유지한 채 재조판 없이 0ms 테마 전환 가능 |
 | **동작/권장 전환** | `ChapterFrame` 전환 트랜지션 제거 (`transition: 'none'`) | 기존 `opacity 140ms ease-out` 트랜지션을 제거하여 챕터 스왑 시에도 일반 페이지 넘김과 동일한 즉각(`0ms`) 전환으로 동작 |
 | **동작/권장 전환** | `skipLeadingBlankLines` 기본값 | 생성자 기본값은 `false`이며, `scrolled` 페이지 이동 시 상단 2.5줄 이하 빈 여백 스킵이 필요하면 명시적으로 `skipLeadingBlankLines: true` 전달 |

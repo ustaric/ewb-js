@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EWB-JS Engine Testbed</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="importmap">
+  {
+    "imports": {
+      "fflate": "https://cdn.jsdelivr.net/npm/fflate@0.8.3/esm/browser.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <strong class="brand">EWB-JS</strong>
+        <span id="book-badge" class="badge">GUIDE</span>
+        <span id="book-title" class="book-title">엔진 초기화 중...</span>
+      </div>
+      <div class="topbar-actions">
+        <input id="file-input" type="file" accept=".epub,.txt" hidden>
+        <button id="btn-open-file" type="button" class="btn btn-primary">EPUB / TXT 열기</button>
+        <button id="btn-open-guide" type="button" class="btn">안내 문서</button>
+        <button id="btn-toc" type="button" class="btn" data-panel="toc">목차</button>
+        <button id="btn-search" type="button" class="btn" data-panel="search">검색</button>
+        <button id="btn-settings" type="button" class="btn" data-panel="settings">조판·테마</button>
+        <button id="btn-diag" type="button" class="btn" data-panel="diag">진단·CFI</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="viewer-area">
+        <div id="viewer-stage" class="viewer-stage" aria-label="EWB-JS 뷰어 영역"></div>
+
+        <div id="drop-overlay" class="drop-overlay" hidden>
+          <div class="drop-card">
+            <strong>.epub 또는 .txt 파일을 여기에 놓으세요</strong>
+            <span>모든 파싱은 브라우저 메모리에서만 처리됩니다</span>
+          </div>
+        </div>
+
+        <div id="status-toast" class="status-toast" hidden></div>
+      </section>
+
+      <aside id="side-panel" class="side-panel" hidden>
+        <div class="panel-header">
+          <h2 id="panel-title">패널</h2>
+          <button id="btn-close-panel" type="button" class="btn btn-sm" aria-label="패널 닫기">닫기</button>
+        </div>
+
+        <div id="panel-toc" class="panel-body" hidden>
+          <ul id="toc-list" class="toc-list"></ul>
+        </div>
+
+        <div id="panel-search" class="panel-body" hidden>
+          <form id="search-form" class="inline-form">
+            <input id="search-input" type="search" placeholder="본문 검색어 입력 (예: EWB_ENGINE_DEMO)" required>
+            <button type="submit" class="btn btn-primary btn-sm">검색</button>
+          </form>
+          <p id="search-status" class="muted-note">원시 HTML 기반으로 전체 챕터를 검색합니다.</p>
+          <ul id="search-results" class="search-results"></ul>
+        </div>
+
+        <div id="panel-settings" class="panel-body" hidden>
+          <div class="control-group">
+            <label for="opt-flow">보기 방식 (flow)</label>
+            <select id="opt-flow">
+              <option value="paginated">paginated (가로 다단)</option>
+              <option value="scrolled">scrolled (세로 스냅)</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="opt-spread">다단 열 수 (pageSpread)</label>
+            <select id="opt-spread">
+              <option value="auto">auto (600px+ 자동 2단)</option>
+              <option value="single">single (1단 고정)</option>
+              <option value="double">double (2단 우선)</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="opt-slot">슬롯 모드 (slotMode)</label>
+            <select id="opt-slot">
+              <option value="triple">triple (앞·뒤 사전 조판)</option>
+              <option value="single">single (단일 슬롯)</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="opt-theme">테마 프리셋 (setTheme)</label>
+            <select id="opt-theme">
+              <option value="light">라이트 (기본)</option>
+              <option value="sepia">세피아</option>
+              <option value="dark">다크</option>
+              <option value="amoled">AMOLED 블랙</option>
+              <option value="default">테마 해제 (원본 CSS)</option>
+            </select>
+          </div>
+          <div class="control-group">
+            <label for="opt-font-size">글자 크기: <span id="opt-font-size-val">16px</span></label>
+            <input id="opt-font-size" type="range" min="12" max="28" step="1" value="16">
+          </div>
+          <div class="control-group">
+            <label for="opt-line-height">줄간격 배수: <span id="opt-line-height-val">1.5</span></label>
+            <input id="opt-line-height" type="range" min="1.2" max="2.2" step="0.1" value="1.5">
+          </div>
+          <div class="control-group">
+            <label for="opt-margin">여백 프리셋 (margins)</label>
+            <select id="opt-margin">
+              <option value="compact">좁게 (16 / 20px)</option>
+              <option value="normal" selected>보통 (32 / 40px)</option>
+              <option value="wide">넓게 (48 / 64px)</option>
+            </select>
+          </div>
+          <div class="control-check">
+            <input id="opt-media-snap" type="checkbox" checked>
+            <label for="opt-media-snap">이미지 스냅 맵 (mediaSnapMap)</label>
+          </div>
+          <div class="control-check">
+            <input id="opt-skip-blank" type="checkbox">
+            <label for="opt-skip-blank">상단 빈 줄 스킵 (skipLeadingBlankLines)</label>
+          </div>
+        </div>
+
+        <div id="panel-diag" class="panel-body" hidden>
+          <div class="control-group">
+            <label>현재 위치 CFI</label>
+            <div class="inline-form">
+              <input id="cfi-current" type="text" readonly placeholder="epubcfi(...)">
+              <button id="btn-copy-cfi" type="button" class="btn btn-sm">복사</button>
+            </div>
+          </div>
+          <form id="cfi-jump-form" class="control-group">
+            <label for="cfi-jump-input">CFI 좌표로 이동 (goTo)</label>
+            <div class="inline-form">
+              <input id="cfi-jump-input" type="text" placeholder="epubcfi(/6/4!...)">
+              <button type="submit" class="btn btn-sm">이동</button>
+            </div>
+          </form>
+          <div class="control-check">
+            <input id="opt-diag-enabled" type="checkbox" checked>
+            <label for="opt-diag-enabled">온디맨드 진단 계측 활성 (diagnostics)</label>
+          </div>
+          <div class="button-row">
+            <button id="btn-suspend" type="button" class="btn btn-sm">suspend()</button>
+            <button id="btn-resume" type="button" class="btn btn-sm">resume()</button>
+            <button id="btn-refresh-diag" type="button" class="btn btn-sm">새로고침</button>
+          </div>
+          <pre id="diag-output" class="diag-output">초기화 대기 중...</pre>
+        </div>
+      </aside>
+    </main>
+
+    <footer class="bottombar">
+      <div class="nav-controls">
+        <button id="btn-prev-chapter" type="button" class="btn btn-sm">이전 챕터</button>
+        <button id="btn-prev-page" type="button" class="btn btn-sm">◀ 이전 페이지</button>
+        <button id="btn-next-page" type="button" class="btn btn-sm">다음 페이지 ▶</button>
+        <button id="btn-next-chapter" type="button" class="btn btn-sm">다음 챕터</button>
+      </div>
+      <div class="status-metrics">
+        <span id="page-indicator">- / -</span>
+        <span id="progress-indicator">0.0%</span>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,65 @@
+name: Deploy EWB-JS Demo to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare static site artifact
+        run: |
+          rm -rf _site
+          mkdir -p _site
+          cp -r docs _site/docs
+          for item in index.js core layout parser bridge utils; do
+            if [ -e "$item" ]; then
+              cp -r "$item" "_site/$item"
+            fi
+          done
+          if [ -d "ewb-js" ]; then
+            cp -r ewb-js _site/ewb-js
+          fi
+          cat <<'EOF' > _site/index.html
+          <!DOCTYPE html>
+          <html lang="ko">
+          <head>
+            <meta charset="utf-8">
+            <meta http-equiv="refresh" content="0; url=./docs/">
+            <title>EWB-JS Engine Demo</title>
+          </head>
+          <body>
+            <p><a href="./docs/">EWB-JS 테스트 페이지로 이동</a></p>
+          </body>
+          </html>
+          EOF
+          touch _site/.nojekyll
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
